@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "check runtime",
+      "type": "process",
+      "command": "sh",
+      "args": ["scripts/check-task-env.sh"],
+      "problemMatcher": []
+    },
+    {
+      "label": "install-dependencies",
+      "type": "shell",
+      "command": "pnpm install --frozen-lockfile",
+      "dependsOn": "check runtime",
+      "problemMatcher": []
+    },
+    { "label": "pnpm build", "type": "shell", "command": "pnpm run build", "problemMatcher": [] },
+    { "label": "pnpm test", "type": "shell", "command": "pnpm run test", "problemMatcher": [] }
+  ]
+}

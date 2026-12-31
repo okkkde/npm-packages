@@ -1,0 +1,12 @@
+pnpm-lock.yaml
+package-lock.json
+yarn.lock
+.vscode/mcp.json
+dist
+coverage
+**/schema.json
+/AGENTS.md
+*.min.js
+**/auto-imports.d.ts
+**/components.d.ts
+openspec/
