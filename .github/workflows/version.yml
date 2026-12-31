@@ -1,0 +1,68 @@
+name: Prepare versions
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      preflight:
+        description: Only check credentials without writing
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  prepare:
+    if: github.repository == 'okkkde/npm-packages' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: npm-version-maintenance
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: detect
+        uses: tellok/actions/github-actions/changesets-version-pr@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          operation: detect
+      - if: inputs.preflight || steps.detect.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.VERSION_PR_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq '.permissions.push')" = true
+          gh api "repos/$GITHUB_REPOSITORY/pulls?per_page=1" --silent
+      - if: inputs.preflight
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN"
+          cd "$RUNNER_TEMP"
+          # shellcheck disable=SC2016
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > .npmrc
+          trap 'rm .npmrc' EXIT
+          npm whoami --registry=https://registry.npmjs.org/ >/dev/null
+      - if: "!inputs.preflight && steps.detect.outputs.found == 'true'"
+        uses: ./.github/actions/setup
+      - id: plan
+        if: "!inputs.preflight && steps.detect.outputs.found == 'true'"
+        run: node scripts/release/plan.mjs prepare
+      - if: steps.plan.outputs.ready == 'true'
+        uses: tellok/actions/github-actions/changesets-version-pr@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          operation: maintain
+          base: main
+          branch: release/version-update
+          managed-author: ''
+          github-token: ${{ secrets.VERSION_PR_TOKEN }}
+          title: ${{ steps.plan.outputs.title }}
+          commit-message: 'chore(release): 更新包版本及变更日志'
+          body-file: node_modules/version-body.md
+          version-command: git apply --index node_modules/version.patch
+          allowed-paths: |
+            .changeset/*.md
+            packages/*/package.json
+            packages/*/CHANGELOG.md
+            pnpm-lock.yaml
+            .github/npm-release.json
