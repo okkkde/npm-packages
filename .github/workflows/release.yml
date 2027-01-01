@@ -1,0 +1,54 @@
+name: Release npm packages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Original merged version PR number
+        type: string
+        required: true
+      sha:
+        description: Full original merge SHA on main
+        type: string
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  identify:
+    if: github.repository == 'okkkde/npm-packages' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.source.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/source.mjs
+  deliver:
+    needs: identify
+    if: needs.identify.outputs.jobs != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        merge: ${{ fromJSON(needs.identify.outputs.jobs) }}
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/deliver.yml
+    with:
+      sha: ${{ matrix.merge.sha }}
+      base: ${{ matrix.merge.base }}
+    secrets:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

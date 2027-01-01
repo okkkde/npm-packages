@@ -1,0 +1,93 @@
+name: Deliver verified merge
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      base:
+        type: string
+        required: true
+    secrets:
+      NPM_TOKEN:
+        required: false
+concurrency:
+  group: npm-package-delivery
+  cancel-in-progress: false
+jobs:
+  npm:
+    if: github.repository == 'okkkde/npm-packages' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Verify and build original source without runner credentials
+        env:
+          SOURCE: ${{ inputs.sha }}
+          BASE: ${{ inputs.base }}
+        run: |
+          git clone --no-hardlinks --no-checkout . "$RUNNER_TEMP/original"
+          git -C "$RUNNER_TEMP/original" checkout --detach "$SOURCE"
+          mkdir "$RUNNER_TEMP/output"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=true -e TOOLCHAIN_STRICT=1 \
+            -e RUNNER_TEMP=/out -e BASE -v "$RUNNER_TEMP/original:/src" -v "$RUNNER_TEMP/output:/out" \
+            -w /src node:26.12.0-bookworm bash -euc '
+              cd /tmp
+              npm install --prefix /tmp/tools -g pnpm@12.31.0 --ignore-scripts --no-audit
+              cd /src
+              export PATH=/tmp/tools/bin:$PATH
+              pnpm install --frozen-lockfile --ignore-scripts
+              node scripts/release/plan.mjs verify "$BASE"
+              pnpm run check
+              node scripts/release/pack.mjs
+            '
+      - id: publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          SOURCE: ${{ inputs.sha }}
+        run: node scripts/release/publish.mjs
+  github:
+    needs: npm
+    if: always() && !cancelled() && needs.npm.outputs.published != '' && needs.npm.outputs.published != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        package: ${{ fromJSON(needs.npm.outputs.published) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - id: metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.sha }}
+          RECEIPT: ${{ toJSON(matrix.package) }}
+        run: node scripts/release/github.mjs
+      - uses: tellok/actions/github-actions/github-release@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          source: ${{ inputs.sha }}
+          tag: ${{ steps.metadata.outputs.tag }}
+          name: ${{ steps.metadata.outputs.tag }}
+          notes-file: notes.md
+          assets-file: assets.json
+          latest: ${{ steps.metadata.outputs.latest }}
+          prerelease: ${{ steps.metadata.outputs.prerelease }}

@@ -56,11 +56,33 @@ pnpm -r list --depth -1
 
 将示例名换成唯一包名。源码放在成员目录，测试放在根目录的 `tests/example/`。成员可按需提供 build 和 test 脚本，单包构建用 `pnpm --filter @okkkde/example run build`。内部依赖使用 `workspace:^` 等范围。提交成员清单和更新后的根锁文件。
 
-## 版本管理
+## 版本管理与发布
 
-[Changesets 配置](.changeset/config.json) 以 main 为基线，各包独立升版。引入可发布包后，用 `pnpm exec changeset` 记录受影响的包和变更说明，用 `pnpm exec changeset status` 查看计划。准备版本时在干净工作树运行 `pnpm exec changeset version` 和 `pnpm install --lockfile-only`，审阅版本、CHANGELOG 和依赖范围。
+各包独立升版。根项目和 `private: true` 成员不会上传 npm。GitHub 仓库公开不会自动改变包的访问级别。
 
-当前未配置自动发布。首次发布前需确认 npm 作用域权限、registry 和访问级别。Changesets 默认使用 restricted，保留 private 标记的包不会发布。
+1. 在 `packages/*` 的成员清单中填写唯一包名、版本、入口和分发文件。准备发布时移除 `private: true`，公开包显式设置 `publishConfig.access` 为 `public`。带作用域的包默认沿用 [Changesets](.changeset/config.json) 的 `restricted`，无作用域的包必须明确公开。仅支持官方 npm registry。
+2. 运行 `pnpm exec changeset` 选择包和版本增量，用 `pnpm exec changeset status` 核对计划。将变更集连同代码、成员清单和锁文件提交到业务 PR。首次从 `0.0.0` 开始时，minor 对应 `0.1.0`，major 对应 `1.0.0`。
+3. 合入 main 后，[Prepare versions](.github/workflows/version.yml) 检测待消费的变更集，无变更时跳过。它在隔离副本生成版本、依赖、CHANGELOG 和 `.github/npm-release.json`，维护 `release/version-update` 到 main 的唯一版本 PR。保留自动生成的分支与正文标记。版本 PR 会从基线重算并比对完整 Git 树。
+4. **合并版本 PR 将触发正式发布。** [Release npm packages](.github/workflows/release.yml) 校验原 PR、合并提交和版本清单。[交付工作流](.github/workflows/deliver.yml) 在无发布凭据的容器中按原提交检查、构建并打包。请保持产物可复现。只有计划内的包按运行时依赖顺序上传，临时归档留在本次执行器，不作为公共附件。
+5. 稳定版先使用 `candidate`，校验 npm 返回的归档摘要后推进 `latest`。预发布使用 `beta`。已存在的更高渠道版本保持不变。每个确认成功的成员创建独立的 `完整包名@版本` 标签和 GitHub Release，附该版本的 SHA-512 校验文件。即使 npm 包为 restricted，仓库中的包名、版本和变更说明仍然公开。
+
+### 凭据与首发
+
+| 凭据               | 使用范围                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------- |
+| `VERSION_PR_TOKEN` | 组织 Actions Secret，专用于受管版本分支和 PR，需要 Contents 和 Pull requests 读写权限 |
+| `NPM_TOKEN`        | 组织 Actions Secret，用于受限包读取及 npm 策略允许的认证回退。不得写入仓库            |
+| `GITHUB_TOKEN`     | GitHub 自动提供，仅创建标签、Release 的作业有仓库内容写权限                           |
+
+在 Actions 中选择 **Prepare versions → Run workflow**，分支选 main，保持 `preflight` 勾选。预检仅检查 GitHub 仓库访问、PR 读取和 npm 登录身份，不写入版本，也无法证明某个包具备发布权限。取消勾选可重新维护版本 PR。
+
+在 npm 的包设置中为 `okkkde/npm-packages` 配置 [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)，调用工作流为 `release.yml`，由 `deliver.yml` 执行发布，允许发布和管理 dist-tag。首次建包尚无可信发布者时，仅在账号和包策略允许时使用细粒度令牌。若策略需要暂存发布及人工审批，先由维护者完成首发授权，流水线不会绕过审批。
+
+### 失败恢复
+
+在 **Release npm packages → Run workflow** 选择 main，填写已合并版本 PR 编号和原合并提交的完整 40 位 SHA。先检查失败步骤，确认上传结果不明的版本已能查询。工作流从原提交重新构建，核对 npm 的 `dist.integrity`，相同内容复用，冲突停止。部分失败时已成功的包保留，依赖未就绪的包等待补发。不要手工升版、移动标签或用普通 PR 补发。
+
+若要暂停发布，在 Actions 中禁用 **Release npm packages**，同时检查仍在执行的任务。恢复后按原 PR 和提交补发。可分别运行 `node --test tests/release/*.test.mjs` 和 `actionlint` 检查发布逻辑与工作流，二者均不执行真实发布。
 
 ## 术语表（Glossary）
 

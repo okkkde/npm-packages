@@ -21,7 +21,7 @@
     "test:server-time": "vitest run",
     "test:browser": "playwright test --config tests/use-server-time/browser/playwright.config.mjs",
     "build": "pnpm run toolchain:check && pnpm -r --if-present run build",
-    "test": "pnpm run toolchain:check && pnpm -r --if-present run test",
+    "test": "pnpm run toolchain:check && node --test tests/release/*.test.mjs && pnpm -r --if-present run test",
     "check": "pnpm run format:check && pnpm run lint && pnpm run type-check && pnpm run build && pnpm run test"
   },
   "devDependencies": {
