@@ -1,5 +1,6 @@
-import { getCoreClockInternal, isObjectRecord } from '../core/index.js';
-import type { MonotonicReading, ReferenceClock, ServerTimeClock } from '../core/index.js';
+import { getCoreClockInternal, isObjectRecord, normalizeHttpOrigin } from '../core/index.js';
+import type { AutoSampleBinding, MonotonicReading, ReferenceClock, ServerTimeClock } from '../core/index.js';
+import { selectAutomaticResponseCandidate } from '../core/response.js';
 import { createResourceTimingTracker } from './resource-timing.js';
 import type { ResourceTimingTracker } from './resource-timing.js';
 import { createSessionOffsetWriter, readSessionClockOffset } from './session-storage.js';
@@ -9,7 +10,6 @@ import type {
   BrowserDocumentLike,
   BrowserEnvironment,
   BrowserFetchInit,
-  BrowserFetchResponseLike,
   BrowserLocationLike,
   BrowserPerformanceLike,
   BrowserPerformanceObserverLike,
@@ -24,6 +24,8 @@ interface InFlightRequest {
 }
 
 interface BrowserActivation {
+  readonly faviconBinding: AutoSampleBinding;
+  readonly workerBinding: AutoSampleBinding;
   readonly tracker: ResourceTimingTracker;
   readonly cleanups: Array<() => void>;
   inFlight?: InFlightRequest;
@@ -205,23 +207,6 @@ function resolveSameOriginFaviconUrl(
   return { requestInput: relative, resolvedUrl: relative, expectedOrigin };
 }
 
-function isSameOriginResponse(response: BrowserFetchResponseLike, expectedOrigin: string | undefined): boolean {
-  if (response.type === 'opaque' || response.type === 'opaqueredirect' || response.type === 'error') {
-    return false;
-  }
-  if (expectedOrigin === undefined) {
-    return true;
-  }
-  if (typeof response.url !== 'string' || response.url.length === 0) {
-    return true;
-  }
-  try {
-    return new URL(response.url).origin === expectedOrigin;
-  } catch {
-    return false;
-  }
-}
-
 export function isBrowserRuntime(): boolean {
   return typeof window !== 'undefined' && typeof document !== 'undefined';
 }
@@ -273,59 +258,74 @@ export function createBrowserPlatformController(
     // 在读取宿主能力前占位，准备期间同步触发的恢复也复用同一请求。
     const request: InFlightRequest = {};
     owner.inFlight = request;
-    const canCommit = (): boolean => active === owner && owner.inFlight === request && !internal.isDisposed();
+    const ownsRequest = (): boolean => active === owner && owner.inFlight === request && !internal.isDisposed();
     try {
       const send = customFetch ?? globalThis.fetch?.bind(globalThis);
-      if (typeof send !== 'function' || !canCommit()) return;
+      if (typeof send !== 'function' || !ownsRequest()) return;
       const { requestInput, resolvedUrl, expectedOrigin } = resolveSameOriginFaviconUrl(
         getDocument(),
         getLocation(),
         wallNow(),
         ++requestCounter,
       );
-      if (!canCommit()) return;
+      if (!ownsRequest()) return;
       try {
         request.controller = createAbortController();
       } catch {
         // 不支持取消时，仍可通过请求身份丢弃迟到的响应。
       }
-      if (!canCommit()) {
+      if (!ownsRequest()) {
         safelyRelease(() => request.controller?.abort());
         return;
       }
-      const init: BrowserFetchInit = { method: 'HEAD', cache: 'no-cache', signal: request.controller?.signal };
+      const signal = request.controller?.signal;
+      const canCommit = (): boolean => signal?.aborted !== true && ownsRequest();
+      const init: BrowserFetchInit = { method: 'HEAD', cache: 'no-cache', signal };
       const token = owner.tracker.beginRequest(resolvedUrl, readPerfNow());
+      const requestSource = normalizeHttpOrigin(resolvedUrl);
       if (!canCommit()) return;
 
       // 准备期间的新样本先于实际发送，只有发送后的更新才参与乱序保护。
-      const requestStartSeq = internal.getCalibrationSeq();
+      const samplingRequest = internal.beginAutoRequest(owner.faviconBinding, requestSource);
+      if (!ownsRequest()) return;
       owner.requested = true;
       const response = await send(requestInput, init);
-      if (!canCommit() || !isSameOriginResponse(response, expectedOrigin)) return;
+      if (samplingRequest === undefined || active !== owner || owner.inFlight !== request) return;
+      const observation = internal.observeAutoSample(owner.faviconBinding, samplingRequest);
+      if (observation === undefined || !canCommit()) return;
 
-      const receivePerfNow = readPerfNow();
-      const monotonicOrigin = internal.getMonotonicOrigin();
-      const currentRef = internal.getReferenceNow();
-      const sampleReferenceMs = owner.tracker.resolveSampleReferenceMs(
-        token,
-        response.url,
-        receivePerfNow,
-        monotonicOrigin,
-        currentRef,
-      );
+      const type = response.type;
+      if (type === 'opaque' || type === 'opaqueredirect' || type === 'error') return;
+      const responseUrl = response.url || undefined;
+      if (responseUrl !== undefined && expectedOrigin !== undefined && new URL(responseUrl).origin !== expectedOrigin) {
+        return;
+      }
+      const redirected = response.redirected === true;
+      const source =
+        responseUrl === undefined ? (redirected ? undefined : requestSource) : normalizeHttpOrigin(responseUrl);
+      const { monotonicOrigin, referenceMs } = observation;
+      const evidence =
+        monotonicOrigin !== undefined && env.referenceClock === undefined && !redirected
+          ? owner.tracker.resolveResponseEvidence(
+              token,
+              responseUrl,
+              referenceMs - monotonicOrigin,
+              monotonicOrigin,
+              referenceMs,
+            )
+          : undefined;
       if (!canCommit()) return;
-      internal.applyHeaders(response.headers, {
-        sampleReferenceMs,
-        kind: 'auto',
-        requestStartSeq,
+      const candidate = selectAutomaticResponseCandidate({
+        readHeaders: () => response.headers,
+        receivedAtMs: observation.receivedAtMs,
+        knownCached: evidence?.knownCached,
+      });
+      if (candidate.kind !== 'date') return;
+      observation.commit(candidate, {
+        source,
+        sampleReferenceMs: evidence?.sampleReferenceMs,
         restartTicker: true,
-        canCommit: () => {
-          if (!canCommit()) return false;
-          // 核心判序后还会读参考时钟，宿主可在这次读取中同步提交更新的样本。
-          if (internal.getCalibrationSeq() === requestStartSeq) return true;
-          const latest = internal.getLastLiveSampleReference();
-          return sampleReferenceMs !== undefined && latest !== undefined && sampleReferenceMs > latest;
-        },
+        canCommit,
       });
     } catch {
       // 宿主读取异常、请求失败和主动取消均保留当前估值。
@@ -339,6 +339,8 @@ export function createBrowserPlatformController(
     if (active || !internal || internal.isDisposed()) return;
 
     const owner: BrowserActivation = {
+      faviconBinding: internal.createAutoSampleBinding(),
+      workerBinding: internal.createAutoSampleBinding(),
       tracker: createResourceTimingTracker(getPerformance, (callback) =>
         createObserver((list) => {
           if (isCurrent()) callback(list);
@@ -421,10 +423,13 @@ export function createBrowserPlatformController(
     }
 
     if (!isCurrent()) return;
-    const detachWorker = attachServiceWorkerBridge(getServiceWorker, getDocument, getLocation, (serverTimeMs) => {
-      if (!isCurrent()) return;
-      internal.applySample({ serverTimeMs, kind: 'manual', restartTicker: true }, isCurrent);
-    });
+    const detachWorker = attachServiceWorkerBridge(
+      getServiceWorker,
+      getDocument,
+      getLocation,
+      () => internal.observeAutoSample(owner.workerBinding),
+      isCurrent,
+    );
     if (!own(detachWorker)) return;
 
     // 缓存命中或核心首次订阅时已有刷新。混合订阅只补发当前快照，保留原节拍。
@@ -453,6 +458,9 @@ export function createBrowserPlatformController(
     active = undefined;
     const request = owner.inFlight;
     owner.inFlight = undefined;
+    const internal = getCoreClockInternal(clock);
+    internal?.releaseAutoSampleBinding(owner.faviconBinding);
+    internal?.releaseAutoSampleBinding(owner.workerBinding);
     const cleanups = owner.cleanups.splice(0);
     safelyRelease(() => request?.controller?.abort());
     for (const cleanup of cleanups) safelyRelease(cleanup);

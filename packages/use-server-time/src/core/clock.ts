@@ -1,11 +1,18 @@
 import { DEFAULT_TICK_INTERVAL_MS, isObjectRecord, isValidTimestampMs } from './guards.js';
 import { extractDateHeader } from './http-date.js';
+import { activeSampleQuality, canStoreDate, canUseDate, sampleIsAfter, timestampQuality } from './precision.js';
+import type { SampleQuality } from './precision.js';
+import { DateSampleWindows, extendDateWindow, MAX_AUTO_DELAY_MS, SAMPLE_WINDOW_MS } from './sampling.js';
+import type { AutoSampleSource } from './sampling.js';
 import type {
+  AutoSampleBinding,
+  AutoSampleCandidate,
+  AutoSampleCommitOptions,
+  AutoSampleObservation,
+  AutoSampleRequest,
   CoreClockInternal,
   CoreClockOptions,
   DisposableServerTimeClock,
-  InternalHeadersSampleOptions,
-  InternalSampleInput,
   LiveCalibrationEvent,
   MonotonicReading,
   ReferenceClock,
@@ -40,6 +47,22 @@ interface ScheduledTick {
 
 interface CalibrationEntry {
   listener: (event: LiveCalibrationEvent) => void;
+}
+
+interface SampleReference {
+  readonly ref: number;
+  readonly monotonic?: MonotonicReading;
+}
+
+interface RequestState {
+  readonly binding: AutoSampleBinding;
+  readonly epoch: number;
+  readonly order: number;
+  readonly calibrationSeq: number;
+  readonly sentAtMs: number;
+  readonly source: AutoSampleSource | undefined;
+  readonly window: symbol | undefined;
+  settled: boolean;
 }
 
 const clockInternalRegistry = new WeakMap<ServerTimeClock, CoreClockInternal>();
@@ -169,6 +192,16 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
   let calibrationSeq = 0;
   let offsetChangeSeq: number | undefined;
   let lastLiveSampleRef: number | undefined = undefined;
+  let sampleQuality: SampleQuality | undefined;
+  let referenceEpoch = 0;
+  let estimateVersion = 0;
+  let lastSampleReferenceMs: number | undefined;
+  let lastSampleOrigin: number | undefined;
+  let nextRequestOrder = 0;
+  let highestAcceptedRequestOrder = 0;
+  const dateWindows = new DateSampleWindows();
+  const autoBindings = new WeakSet<AutoSampleBinding>();
+  const autoRequests = new WeakMap<AutoSampleRequest, RequestState>();
 
   let snapshot: ServerTimeSnapshot | undefined = undefined;
   const subscribers = new Set<SubscriberEntry>();
@@ -183,29 +216,21 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     return referenceClock.wallNow();
   }
 
-  function tryReadFreshMonotonic(): { origin: number; now: number; ref: number } | undefined {
-    const reader = referenceClock.readMonotonic;
-    if (reader === undefined) {
-      return undefined;
-    }
+  function tryReadFreshMonotonic(clock = referenceClock): { origin: number; now: number; ref: number } | undefined {
     try {
+      const reader = clock.readMonotonic;
+      if (reader === undefined) return undefined;
       const reading = reader();
       if (reading === undefined) {
         return undefined;
       }
-      if (
-        typeof reading.origin !== 'number' ||
-        !Number.isFinite(reading.origin) ||
-        typeof reading.now !== 'number' ||
-        !Number.isFinite(reading.now)
-      ) {
-        return undefined;
-      }
-      const ref = reading.origin + reading.now;
+      const { origin, now } = reading;
+      if (!Number.isFinite(origin) || !Number.isFinite(now)) return undefined;
+      const ref = origin + now;
       if (!Number.isFinite(ref)) {
         return undefined;
       }
-      return { origin: reading.origin, now: reading.now, ref };
+      return { origin, now, ref };
     } catch {
       return undefined;
     }
@@ -215,23 +240,42 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     if (monotonicFaulted) {
       return undefined;
     }
+    const version = estimateVersion;
     const fresh = tryReadFreshMonotonic();
-    if (fresh === undefined) {
-      monotonicFaulted = true;
-      return undefined;
-    }
-    if (lastMonotonicNow !== undefined && fresh.now < lastMonotonicNow) {
-      monotonicFaulted = true;
-      return undefined;
-    }
-    if (lastMonotonicRef !== undefined && fresh.ref < lastMonotonicRef) {
-      monotonicFaulted = true;
+    if (version !== estimateVersion) return undefined;
+    if (!isValidActiveMonotonic(fresh)) {
+      markMonotonicFault();
       return undefined;
     }
     lastMonotonicOrigin = fresh.origin;
     lastMonotonicNow = fresh.now;
     lastMonotonicRef = fresh.ref;
     return fresh;
+  }
+
+  function isValidActiveMonotonic(
+    fresh: { origin: number; now: number; ref: number } | undefined,
+  ): fresh is { origin: number; now: number; ref: number } {
+    return (
+      fresh !== undefined &&
+      fresh.origin === lastMonotonicOrigin &&
+      (lastMonotonicNow === undefined || fresh.now >= lastMonotonicNow) &&
+      (lastMonotonicRef === undefined || fresh.ref >= lastMonotonicRef)
+    );
+  }
+
+  function resetSampleReference(): void {
+    referenceEpoch += 1;
+    estimateVersion += 1;
+    lastSampleReferenceMs = undefined;
+    lastSampleOrigin = undefined;
+    dateWindows.clear();
+  }
+
+  function markMonotonicFault(): void {
+    if (monotonicFaulted) return;
+    monotonicFaulted = true;
+    resetSampleReference();
   }
 
   function clearMonotonicAnchor(): void {
@@ -248,25 +292,47 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     isRelativeAccurate = false;
     hasLiveCalibration = false;
     lastLiveSampleRef = undefined;
+    sampleQuality = undefined;
+    resetSampleReference();
     clearMonotonicAnchor();
   }
 
+  function readWallEstimateReference(): number {
+    const version = estimateVersion;
+    const wallRef = readWallNow();
+    const previous = lastSampleReferenceMs;
+    if (
+      isCurrentEstimate(version) &&
+      previous !== undefined &&
+      lastSampleOrigin === undefined &&
+      Number.isFinite(wallRef)
+    ) {
+      if (wallRef < previous) {
+        moveProtection(previous, wallRef);
+        resetSampleReference();
+      }
+      lastSampleReferenceMs = wallRef;
+    }
+    return wallRef;
+  }
+
   function computeEstimatedTime(allowInvalidateOnFault: boolean): { time: number; usedOffset: boolean } {
-    if (offsetMs === undefined) {
-      return { time: readWallNow(), usedOffset: false };
+    const offset = offsetMs;
+    if (offset === undefined) {
+      return { time: readWallEstimateReference(), usedOffset: false };
     }
 
     if (referenceMode === 'monotonic') {
       const reading = readValidatedActiveMonotonic();
       if (reading === undefined) {
-        if (allowInvalidateOnFault) {
+        if (allowInvalidateOnFault && monotonicFaulted) {
           invalidateOnMonotonicFault();
         }
         return { time: readWallNow(), usedOffset: false };
       }
-      const corrected = reading.ref + offsetMs;
+      const corrected = reading.ref + offset;
       if (!isValidTimestampMs(corrected)) {
-        monotonicFaulted = true;
+        markMonotonicFault();
         if (allowInvalidateOnFault) {
           invalidateOnMonotonicFault();
         }
@@ -275,8 +341,8 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
       return { time: corrected, usedOffset: true };
     }
 
-    const wallRef = readWallNow();
-    const corrected = wallRef + offsetMs;
+    const wallRef = readWallEstimateReference();
+    const corrected = wallRef + offset;
     if (!isValidTimestampMs(corrected)) {
       return { time: wallRef, usedOffset: false };
     }
@@ -384,80 +450,78 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     }
   }
 
-  function applySample(input: InternalSampleInput, canCommit?: () => boolean): boolean {
-    if (disposed) {
-      return false;
-    }
-    const { serverTimeMs, restartTicker = true } = input;
-    if (!isValidTimestampMs(serverTimeMs)) {
-      return false;
-    }
+  function isCurrentEstimate(version: number): boolean {
+    return !disposed && version === estimateVersion;
+  }
 
-    const kind = input.kind ?? 'manual';
-    if (kind === 'auto' && input.requestStartSeq !== undefined && input.requestStartSeq !== calibrationSeq) {
-      const canProveNewer =
-        input.sampleReferenceMs !== undefined &&
-        Number.isFinite(input.sampleReferenceMs) &&
-        lastLiveSampleRef !== undefined &&
-        input.sampleReferenceMs > lastLiveSampleRef;
-      if (!canProveNewer) {
-        return false;
+  function moveProtection(previousRef: number, nextRef: number): void {
+    if (sampleQuality !== undefined) {
+      const remaining = Math.max(0, sampleQuality.expiresAt - previousRef);
+      sampleQuality = remaining === 0 ? undefined : { ...sampleQuality, expiresAt: nextRef + remaining };
+    }
+  }
+
+  function readSampleReference(
+    version: number,
+    wallMs?: number,
+    explicit = false,
+  ): (SampleReference & { version: number }) | undefined {
+    try {
+      const fresh = tryReadFreshMonotonic();
+      if (!isCurrentEstimate(version)) return undefined;
+      if (referenceMode === 'monotonic' && !explicit && (monotonicFaulted || !isValidActiveMonotonic(fresh))) {
+        markMonotonicFault();
+        return undefined;
       }
-    }
-
-    const freshMonotonic = tryReadFreshMonotonic();
-    let nextMode: 'wall' | 'monotonic';
-    let currentRef: number;
-
-    if (freshMonotonic !== undefined) {
-      nextMode = 'monotonic';
-      currentRef = freshMonotonic.ref;
-    } else {
-      nextMode = 'wall';
-      currentRef = readWallNow();
-    }
-
-    if (!Number.isFinite(currentRef)) {
-      return false;
-    }
-
-    let sampleRef = currentRef;
-    if (input.sampleReferenceMs !== undefined) {
-      if (!Number.isFinite(input.sampleReferenceMs) || input.sampleReferenceMs > currentRef) {
-        return false;
+      const ref = fresh?.ref ?? wallMs ?? readWallNow();
+      if (!isCurrentEstimate(version) || !Number.isFinite(ref)) return undefined;
+      const previous = lastSampleReferenceMs;
+      if (previous !== undefined && (lastSampleOrigin !== fresh?.origin || ref < previous)) {
+        if (referenceMode === 'monotonic' && !explicit) {
+          markMonotonicFault();
+          return undefined;
+        }
+        moveProtection(previous, ref);
+        resetSampleReference();
       }
-      sampleRef = input.sampleReferenceMs;
-    }
 
-    const nextOffset = serverTimeMs - sampleRef;
-    if (!Number.isFinite(nextOffset)) {
-      return false;
+      const reading = { ref, monotonic: fresh, version: estimateVersion };
+      lastSampleReferenceMs = ref;
+      lastSampleOrigin = fresh?.origin;
+      return reading;
+    } catch {
+      return undefined;
     }
+  }
 
-    const estimatedNow = sampleRef === currentRef ? serverTimeMs : currentRef + nextOffset;
-    if (!isValidTimestampMs(estimatedNow)) {
-      return false;
-    }
-
-    // 读取响应头、参考时钟或核验宿主回调时都可能重入解绑。
-    if (canCommit?.() === false || disposed) {
-      return false;
-    }
-
-    const previousOffsetMs = offsetMs;
-    offsetMs = nextOffset;
-    if (nextMode === 'monotonic' && freshMonotonic !== undefined) {
+  function setReferenceAnchor(current: SampleReference): void {
+    if (current.monotonic !== undefined) {
       referenceMode = 'monotonic';
-      lastMonotonicOrigin = freshMonotonic.origin;
-      lastMonotonicNow = freshMonotonic.now;
-      lastMonotonicRef = freshMonotonic.ref;
+      lastMonotonicOrigin = current.monotonic.origin;
+      lastMonotonicNow = current.monotonic.now;
+      lastMonotonicRef = current.ref;
       monotonicFaulted = false;
     } else {
       clearMonotonicAnchor();
     }
+  }
 
+  function commitCalibration(
+    current: SampleReference,
+    sampleRef: number,
+    serverTimeMs: number,
+    nextOffset: number,
+    estimatedNow: number,
+    quality: SampleQuality | undefined,
+    restartTicker: boolean,
+  ): boolean {
+    const previousOffsetMs = offsetMs;
+    offsetMs = nextOffset;
+    sampleQuality = quality;
+    setReferenceAnchor(current);
     isRelativeAccurate = true;
     hasLiveCalibration = true;
+    estimateVersion += 1;
     calibrationSeq += 1;
     lastLiveSampleRef = sampleRef;
 
@@ -470,7 +534,7 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
       previousOffsetMs,
       offsetChanged,
       serverTimeMs,
-      referenceNowMs: currentRef,
+      referenceNowMs: current.ref,
     });
     const entries = Array.from(liveCalibrationListeners);
     publishSnapshot(estimatedNow, true, true, restartTicker);
@@ -478,58 +542,279 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     return true;
   }
 
-  function applyHeaders(headers: unknown, headerOptions: InternalHeadersSampleOptions = {}): boolean {
-    if (disposed) {
+  function checkOwner(canCommit: (() => boolean) | undefined): boolean {
+    try {
+      return canCommit?.() !== false;
+    } catch {
       return false;
     }
-    const receivedAtMs = readWallNow();
-    const parsed = extractDateHeader(headers, receivedAtMs);
-    if (!parsed.ok) {
-      return false;
+  }
+
+  function createAutoSampleBinding(): AutoSampleBinding {
+    const binding = Object.freeze({ identity: Symbol() });
+    if (!disposed) autoBindings.add(binding);
+    return binding;
+  }
+
+  function releaseAutoSampleBinding(binding: AutoSampleBinding): void {
+    autoBindings.delete(binding);
+    if (dateWindows.release(binding)) estimateVersion += 1;
+    if (sampleQuality?.kind === 'provisional' && sampleQuality.binding === binding) {
+      sampleQuality = { ...sampleQuality, source: undefined };
     }
-    return applySample(
-      {
-        serverTimeMs: parsed.timestampMs,
-        sampleReferenceMs: headerOptions.sampleReferenceMs,
-        kind: headerOptions.kind,
-        requestStartSeq: headerOptions.requestStartSeq,
-        restartTicker: headerOptions.restartTicker,
-      },
-      headerOptions.canCommit,
+  }
+
+  function beginAutoRequest(binding: AutoSampleBinding, source?: AutoSampleSource): AutoSampleRequest | undefined {
+    if (disposed || !autoBindings.has(binding)) return undefined;
+    const reading = readSampleReference(estimateVersion);
+    if (reading === undefined || !isCurrentEstimate(reading.version) || !autoBindings.has(binding)) return undefined;
+    const previous = source === undefined ? undefined : dateWindows.find(binding, source, true);
+    const window =
+      previous !== undefined && reading.ref < previous.window.firstReferenceMs + SAMPLE_WINDOW_MS
+        ? previous.identity
+        : undefined;
+    const request = Object.freeze({ identity: Symbol() });
+    autoRequests.set(request, {
+      binding,
+      // 起点读钟可能同步发出其他请求，此时按读钟完成后实际交给调用方的顺序编号。
+      order: ++nextRequestOrder,
+      epoch: referenceEpoch,
+      calibrationSeq,
+      sentAtMs: reading.ref,
+      source,
+      window,
+      settled: false,
+    });
+    return request;
+  }
+
+  function requestIsCurrent(binding: AutoSampleBinding, request: RequestState): boolean {
+    return (
+      request.binding === binding &&
+      !request.settled &&
+      request.epoch === referenceEpoch &&
+      request.order > highestAcceptedRequestOrder &&
+      (request.window === undefined || dateWindows.has(request.window))
     );
   }
 
+  function observeAutoSample(binding: AutoSampleBinding, token?: AutoSampleRequest): AutoSampleObservation | undefined {
+    if (disposed || !autoBindings.has(binding)) return undefined;
+    const request = token === undefined ? undefined : autoRequests.get(token);
+    if (token !== undefined && (request === undefined || !requestIsCurrent(binding, request))) return undefined;
+
+    const started = estimateVersion;
+    const observed = readSampleReference(started);
+    if (observed === undefined || (request !== undefined && !requestIsCurrent(binding, request))) return undefined;
+    let receivedAtMs: number;
+    try {
+      receivedAtMs = observed.monotonic === undefined ? observed.ref : readWallNow();
+    } catch {
+      return undefined;
+    }
+    if (
+      !isCurrentEstimate(observed.version) ||
+      !autoBindings.has(binding) ||
+      !Number.isFinite(receivedAtMs) ||
+      (request !== undefined && !requestIsCurrent(binding, request))
+    ) {
+      return undefined;
+    }
+
+    let settled = false;
+    return {
+      receivedAtMs,
+      referenceMs: observed.ref,
+      monotonicOrigin: observed.monotonic?.origin,
+      commit(candidate, options = {}) {
+        if (settled) return false;
+        settled = true;
+        return commitAutomatic(binding, request, observed, candidate, options);
+      },
+    };
+  }
+
+  function commitAutomatic(
+    binding: AutoSampleBinding,
+    request: RequestState | undefined,
+    observed: SampleReference & { version: number },
+    candidate: AutoSampleCandidate,
+    options: AutoSampleCommitOptions,
+  ): boolean {
+    if (request !== undefined) {
+      if (!requestIsCurrent(binding, request)) return false;
+      request.settled = true;
+    }
+    if (!isCurrentEstimate(observed.version) || !autoBindings.has(binding)) return false;
+    const { kind, timestampMs } = candidate;
+    if (!isValidTimestampMs(timestampMs)) return false;
+    const receivedRef = options.sampleReferenceMs ?? observed.ref;
+    const sentAtMs = request?.sentAtMs;
+    if (
+      !Number.isFinite(receivedRef) ||
+      receivedRef > observed.ref ||
+      (sentAtMs !== undefined && (receivedRef < sentAtMs || receivedRef - sentAtMs >= MAX_AUTO_DELAY_MS))
+    ) {
+      return false;
+    }
+    if (
+      request !== undefined &&
+      request.calibrationSeq !== calibrationSeq &&
+      (options.sampleReferenceMs === undefined || lastLiveSampleRef === undefined || receivedRef <= lastLiveSampleRef)
+    ) {
+      return false;
+    }
+    const current = readSampleReference(observed.version);
+    if (
+      current === undefined ||
+      current.ref < observed.ref ||
+      current.ref - receivedRef >= MAX_AUTO_DELAY_MS ||
+      !checkOwner(options.canCommit) ||
+      !isCurrentEstimate(observed.version) ||
+      !autoBindings.has(binding)
+    ) {
+      return false;
+    }
+
+    const source = 'source' in options ? options.source : request?.source;
+    const offset = timestampMs - receivedRef;
+    if (!isValidTimestampMs(current.ref + offset)) return false;
+    const active = activeSampleQuality(sampleQuality, receivedRef, sentAtMs);
+    const restartTicker = options.restartTicker ?? true;
+    if (kind === 'timestamp') {
+      const quality = timestampQuality(active, { binding, source }, offset, offsetMs, receivedRef, sentAtMs);
+      if (quality === undefined) return false;
+      if (sentAtMs !== undefined) dateWindows.clear();
+      else discardExpiredConstraints(receivedRef);
+      if (request !== undefined) highestAcceptedRequestOrder = request.order;
+      return commitCalibration(current, receivedRef, timestampMs, offset, current.ref + offset, quality, restartTicker);
+    }
+
+    const bounded = sentAtMs !== undefined;
+    if (!canStoreDate(active, bounded)) return false;
+    const record = source === undefined ? undefined : dateWindows.find(binding, source, bounded);
+    if (active?.kind === 'phase' && !bounded && record?.identity !== active.window) return false;
+    const previous = record?.window;
+    const windowDeadline = previous === undefined ? undefined : previous.firstReferenceMs + SAMPLE_WINDOW_MS;
+    if (
+      windowDeadline !== undefined &&
+      receivedRef >= windowDeadline &&
+      !sampleIsAfter(receivedRef, sentAtMs, windowDeadline)
+    ) {
+      return false;
+    }
+    const wasHeldByExpiredQuality =
+      previous !== undefined &&
+      active === undefined &&
+      sampleQuality !== undefined &&
+      previous.firstReferenceMs < sampleQuality.expiresAt;
+    const usableRecord =
+      record !== undefined && windowDeadline !== undefined && receivedRef < windowDeadline && !wasHeldByExpiredQuality
+        ? record
+        : undefined;
+    const window = extendDateWindow(usableRecord?.window, timestampMs, receivedRef, sentAtMs);
+    if (window === undefined || !isValidTimestampMs(current.ref + window.offsetMs)) return false;
+    const identity = usableRecord?.identity ?? Symbol();
+    const expiresAt = window.firstReferenceMs + SAMPLE_WINDOW_MS;
+    const quality: SampleQuality | undefined = window.narrowed
+      ? bounded
+        ? { kind: 'bounded', expiresAt, errorMs: (window.upper - window.lower) / 2 }
+        : { kind: 'phase', expiresAt, window: identity }
+      : undefined;
+    const shouldPublish =
+      canUseDate(active, quality) && (quality !== undefined || usableRecord?.window.offsetMs !== window.offsetMs);
+    if (source === undefined && !shouldPublish) return false;
+
+    if (active === undefined) discardExpiredConstraints(receivedRef);
+    if (source !== undefined) {
+      dateWindows.store({ binding, source, bounded, identity, window }, receivedRef);
+    }
+    if (request !== undefined) highestAcceptedRequestOrder = request.order;
+    if (!shouldPublish) {
+      estimateVersion += 1;
+      return false;
+    }
+    return commitCalibration(
+      current,
+      receivedRef,
+      timestampMs,
+      window.offsetMs,
+      current.ref + window.offsetMs,
+      quality,
+      restartTicker,
+    );
+  }
+
+  function discardExpiredConstraints(referenceMs: number): void {
+    if (sampleQuality !== undefined && referenceMs >= sampleQuality.expiresAt) {
+      dateWindows.discardBefore(sampleQuality.expiresAt);
+    }
+  }
+
+  function syncByTimestamp(serverTimeMs: number): boolean {
+    if (disposed || !isValidTimestampMs(serverTimeMs)) return false;
+    const current = readSampleReference(estimateVersion, undefined, true);
+    if (current === undefined) return false;
+    const offset = serverTimeMs - current.ref;
+    if (!Number.isFinite(offset)) return false;
+    dateWindows.clear();
+    return commitCalibration(
+      current,
+      current.ref,
+      serverTimeMs,
+      offset,
+      serverTimeMs,
+      { kind: 'explicit', expiresAt: current.ref + SAMPLE_WINDOW_MS },
+      true,
+    );
+  }
+
+  function syncByHeaders(headers: unknown): boolean {
+    if (disposed) return false;
+    const version = estimateVersion;
+    let wallMs: number;
+    try {
+      wallMs = readWallNow();
+    } catch {
+      return false;
+    }
+    const observed = readSampleReference(version, wallMs);
+    if (observed === undefined) return false;
+    const parsed = extractDateHeader(headers, wallMs);
+    if (
+      !parsed.ok ||
+      !isCurrentEstimate(observed.version) ||
+      activeSampleQuality(sampleQuality, observed.ref) !== undefined
+    ) {
+      return false;
+    }
+    const current = readSampleReference(observed.version);
+    if (current === undefined || current.ref < observed.ref || !isCurrentEstimate(observed.version)) return false;
+    const offset = parsed.timestampMs - observed.ref;
+    const estimatedNow = current.ref + offset;
+    if (!isValidTimestampMs(estimatedNow)) return false;
+    discardExpiredConstraints(observed.ref);
+    return commitCalibration(current, observed.ref, parsed.timestampMs, offset, estimatedNow, undefined, true);
+  }
+
   function applyCachedOffset(cachedOffsetMs: number, canCommit?: () => boolean): boolean {
-    const startSeq = calibrationSeq;
-    const canRestore = (): boolean =>
-      canCommit?.() !== false && !disposed && !hasLiveCalibration && calibrationSeq === startSeq;
+    const version = estimateVersion;
+    const canRestore = (): boolean => checkOwner(canCommit) && isCurrentEstimate(version) && !hasLiveCalibration;
     if (!Number.isFinite(cachedOffsetMs) || !canRestore()) {
       return false;
     }
 
-    const freshMonotonic = tryReadFreshMonotonic();
-    const currentRef = freshMonotonic !== undefined ? freshMonotonic.ref : readWallNow();
-    if (!Number.isFinite(currentRef)) {
-      return false;
-    }
-
-    const estimatedNow = currentRef + cachedOffsetMs;
+    const current = readSampleReference(version);
+    if (current === undefined) return false;
+    const estimatedNow = current.ref + cachedOffsetMs;
     // 参考读数可能同步触发换代、销毁，甚至先采纳实时样本再使其失效。
     if (!isValidTimestampMs(estimatedNow) || !canRestore()) {
       return false;
     }
 
     offsetMs = cachedOffsetMs;
-    if (freshMonotonic !== undefined) {
-      referenceMode = 'monotonic';
-      lastMonotonicOrigin = freshMonotonic.origin;
-      lastMonotonicNow = freshMonotonic.now;
-      lastMonotonicRef = freshMonotonic.ref;
-      monotonicFaulted = false;
-    } else {
-      clearMonotonicAnchor();
-    }
-
+    setReferenceAnchor(current);
+    estimateVersion += 1;
     isRelativeAccurate = false;
     publishSnapshot(estimatedNow, false, true);
     return true;
@@ -540,10 +825,11 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
       return false;
     }
     const startSeq = calibrationSeq;
+    const startClock = referenceClock;
     const result = computeEstimatedTime(true);
     // 参考时钟返回前可能已有新采纳。旧读数不得覆盖新快照，也不能重排新节拍。
     if (disposed) return false;
-    if (startSeq !== calibrationSeq) return offsetMs !== undefined;
+    if (startSeq !== calibrationSeq || startClock !== referenceClock) return offsetMs !== undefined;
     publishSnapshot(result.time, isRelativeAccurate, notify, restartTicker);
     return result.usedOffset;
   }
@@ -556,17 +842,30 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     if (disposed) {
       return;
     }
-    const hadEstimate = offsetMs !== undefined;
-    const previousEstimate = hadEstimate ? computeEstimatedTime(true) : undefined;
-    referenceClock = nextClock;
+    const oldOffset = offsetMs;
+    const oldClock = referenceClock;
+    const startSeq = calibrationSeq;
+    const previousEstimate = oldOffset === undefined ? undefined : computeEstimatedTime(true);
+    if (disposed || oldClock !== referenceClock || startSeq !== calibrationSeq) return;
 
-    if (!hadEstimate || previousEstimate === undefined || !previousEstimate.usedOffset) {
+    if (oldOffset === undefined || previousEstimate === undefined || !previousEstimate.usedOffset) {
+      referenceClock = nextClock;
+      resetSampleReference();
       clearMonotonicAnchor();
       return;
     }
 
-    const freshMonotonic = tryReadFreshMonotonic();
-    const nextRef = freshMonotonic !== undefined ? freshMonotonic.ref : readWallNow();
+    const version = estimateVersion;
+    const freshMonotonic = tryReadFreshMonotonic(nextClock);
+    let nextRef: number;
+    try {
+      nextRef = freshMonotonic?.ref ?? nextClock.wallNow();
+    } catch {
+      nextRef = Number.NaN;
+    }
+    if (!isCurrentEstimate(version)) return;
+    referenceClock = nextClock;
+    resetSampleReference();
     if (!Number.isFinite(nextRef)) {
       invalidateOnMonotonicFault();
       return;
@@ -579,15 +878,12 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     }
 
     offsetMs = nextOffset;
-    if (freshMonotonic !== undefined) {
-      referenceMode = 'monotonic';
-      lastMonotonicOrigin = freshMonotonic.origin;
-      lastMonotonicNow = freshMonotonic.now;
-      lastMonotonicRef = freshMonotonic.ref;
-      monotonicFaulted = false;
-    } else {
-      clearMonotonicAnchor();
-    }
+    moveProtection(previousEstimate.time - oldOffset, nextRef);
+    lastLiveSampleRef = undefined;
+    const reading = { ref: nextRef, monotonic: freshMonotonic };
+    lastSampleReferenceMs = nextRef;
+    lastSampleOrigin = freshMonotonic?.origin;
+    setReferenceAnchor(reading);
   }
 
   function now(): number {
@@ -644,19 +940,13 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     };
   }
 
-  function syncByTimestamp(ms: number): boolean {
-    return applySample({ serverTimeMs: ms, kind: 'manual' });
-  }
-
-  function syncByHeaders(headers: unknown): boolean {
-    return applyHeaders(headers, { kind: 'manual' });
-  }
-
   function dispose(): void {
     if (disposed) {
       return;
     }
     disposed = true;
+    dateWindows.clear();
+    sampleQuality = undefined;
     offsetChangeSeq = undefined;
     clearTick();
     for (const entry of subscribers) {
@@ -703,8 +993,10 @@ export function createCoreClockBundle(options: CoreClockOptions = {}): CoreClock
     },
     isMonotonicActive: () => referenceMode === 'monotonic' && !monotonicFaulted,
     applyCachedOffset,
-    applySample,
-    applyHeaders,
+    createAutoSampleBinding,
+    releaseAutoSampleBinding,
+    beginAutoRequest,
+    observeAutoSample,
     refreshNow,
     switchReferenceClock,
     onLiveCalibrated(listener: (event: LiveCalibrationEvent) => void): () => void {

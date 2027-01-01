@@ -31,14 +31,6 @@ const ASCTIME_DATE_RE =
 const OWS_EDGE_RE = /^[ \t]+|[ \t]+$/g;
 const NON_NEGATIVE_INT_RE = /^\d+$/;
 
-interface HeaderGetterLike {
-  get(name: string): unknown;
-}
-
-function hasHeaderGetter(value: Record<string, unknown>): value is Record<string, unknown> & HeaderGetterLike {
-  return typeof value['get'] === 'function';
-}
-
 function isLeapYear(year: number): boolean {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
@@ -285,10 +277,15 @@ function parseContentLengthItem(raw: unknown): { maxBytes: number | undefined; e
   return { maxBytes: undefined, exceedsLimit: false };
 }
 
-function inspectContentLengthValues(values: readonly unknown[]): {
-  contentLength: number | undefined;
-  exceedsLimit: boolean;
-} {
+type ContentLengthInspection =
+  { ok: true; contentLength: number | undefined } | { ok: false; reason: 'invalid-headers' | 'payload-too-large' };
+
+function inspectContentLengthValues(values: readonly unknown[]): ContentLengthInspection {
+  // 不递归展开数组或访问不可信的元素，包括循环数组。
+  if (values.some(Array.isArray)) {
+    return { ok: false, reason: 'invalid-headers' };
+  }
+
   let contentLength: number | undefined = undefined;
   for (const value of values) {
     const parsed = parseContentLengthItem(value);
@@ -296,10 +293,105 @@ function inspectContentLengthValues(values: readonly unknown[]): {
       contentLength = parsed.maxBytes;
     }
     if (parsed.exceedsLimit) {
-      return { contentLength, exceedsLimit: true };
+      return { ok: false, reason: 'payload-too-large' };
     }
   }
-  return { contentLength, exceedsLimit: false };
+  return { ok: true, contentLength };
+}
+
+type ReadHeaderValue = () => unknown;
+
+interface HeaderFields {
+  own: ReadonlyMap<string, readonly ReadHeaderValue[]>;
+  get?: (name: string) => unknown;
+}
+
+function isHeaderGetter(value: unknown): value is (name: string) => unknown {
+  return typeof value === 'function';
+}
+
+function indexHeaderFields(headers: Record<string, unknown>, names: readonly string[]): HeaderFields {
+  const own = new Map<string, ReadHeaderValue[]>();
+  function addField(key: string, read: ReadHeaderValue): void {
+    const name = key.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    if (!names.includes(name)) {
+      return;
+    }
+    const matches = own.get(name);
+    if (matches === undefined) {
+      own.set(name, [read]);
+    } else {
+      matches.push(read);
+    }
+  }
+
+  if (headers instanceof Map) {
+    const entries: Iterable<readonly [unknown, unknown]> = headers.entries();
+    for (const [key, value] of entries) {
+      if (typeof key === 'string') {
+        addField(key, () => value);
+      }
+    }
+    return { own };
+  }
+
+  const get = headers.get;
+  for (const key of Object.keys(headers)) {
+    addField(key, () => headers[key]);
+  }
+  return isHeaderGetter(get) ? { own, get: (name) => Reflect.apply(get, headers, [name]) } : { own };
+}
+
+function readViaGetter(fields: HeaderFields, name: string, alternateName = name): unknown {
+  const value = fields.get?.(name);
+  return value ?? (name === alternateName ? undefined : fields.get?.(alternateName));
+}
+
+function readContentLengthValues(fields: HeaderFields): unknown[] {
+  const values: unknown[] = [];
+  const viaGetter = readViaGetter(fields, 'content-length', 'Content-Length');
+  if (viaGetter !== undefined && viaGetter !== null) {
+    values.push(viaGetter);
+  }
+  for (const read of fields.own.get('content-length') ?? []) {
+    values.push(read());
+  }
+  return values;
+}
+
+type AutomaticHeaderReader = (name: string, alternateName?: string) => unknown;
+
+export function inspectAutomaticHeaders(headers: unknown, timestampHeader?: string): AutomaticHeaderReader | undefined {
+  if (headers === undefined || headers === null) {
+    return () => undefined;
+  }
+  if (!isObjectRecord(headers)) {
+    return undefined;
+  }
+
+  const names = ['age', 'content-length', 'date'];
+  if (timestampHeader !== undefined) {
+    names.push(timestampHeader);
+  }
+  const fields = indexHeaderFields(headers, names);
+  if (fields.own.has('age') || readViaGetter(fields, 'age', 'Age') != null) {
+    return undefined;
+  }
+  if (!inspectContentLengthValues(readContentLengthValues(fields)).ok) {
+    return undefined;
+  }
+
+  return (name, alternateName) => {
+    const matches = fields.own.get(name);
+    if (matches !== undefined && matches.length > 1) {
+      return undefined;
+    }
+    try {
+      return readViaGetter(fields, name, alternateName) ?? matches?.[0]?.();
+    } catch {
+      return undefined;
+    }
+  };
 }
 
 export function extractDateHeader(headers: unknown, receivedAtMs: number = Date.now()): ParsedDateHeaderResult {
@@ -309,100 +401,23 @@ export function extractDateHeader(headers: unknown, receivedAtMs: number = Date.
       return { ok: false, reason: 'invalid-headers' };
     }
 
-    let rawDate: unknown = undefined;
-    const rawContentLengths: unknown[] = [];
-
-    if (headers instanceof Map) {
-      let dateKeyCount = 0;
-      for (const [key, value] of headers.entries()) {
-        if (typeof key !== 'string') {
-          continue;
-        }
-        const lower = key.toLowerCase();
-        if (lower === 'date') {
-          dateKeyCount += 1;
-          if (dateKeyCount > 1) {
-            return { ok: false, reason: 'duplicate-date' };
-          }
-          rawDate = value;
-        } else if (lower === 'content-length') {
-          rawContentLengths.push(value);
-        }
-      }
-      if (dateKeyCount === 0) {
-        return { ok: false, reason: 'missing-date' };
-      }
-    } else if (hasHeaderGetter(headers)) {
-      const ownKeys = Object.keys(headers);
-      let ownDateKeyCount = 0;
-      const ownContentLengthKeys: string[] = [];
-      for (const key of ownKeys) {
-        const lower = key.toLowerCase();
-        if (lower === 'date') {
-          ownDateKeyCount += 1;
-          if (ownDateKeyCount > 1) {
-            return { ok: false, reason: 'duplicate-date' };
-          }
-        } else if (lower === 'content-length') {
-          ownContentLengthKeys.push(key);
-        }
-      }
-
-      rawDate = headers.get('date');
-      if (rawDate === undefined || rawDate === null) {
-        rawDate = headers.get('Date');
-      }
-      if (rawDate === undefined || rawDate === null) {
-        return { ok: false, reason: 'missing-date' };
-      }
-
-      const lenFromLower = headers.get('content-length');
-      if (lenFromLower !== undefined && lenFromLower !== null) {
-        rawContentLengths.push(lenFromLower);
-      } else {
-        const lenFromTitle = headers.get('Content-Length');
-        if (lenFromTitle !== undefined && lenFromTitle !== null) {
-          rawContentLengths.push(lenFromTitle);
-        }
-      }
-      for (const key of ownContentLengthKeys) {
-        rawContentLengths.push(headers[key]);
-      }
-    } else {
-      const ownKeys = Object.keys(headers);
-      let dateKey: string | undefined = undefined;
-      const contentLengthKeys: string[] = [];
-      for (const key of ownKeys) {
-        const lower = key.toLowerCase();
-        if (lower === 'date') {
-          if (dateKey !== undefined) {
-            return { ok: false, reason: 'duplicate-date' };
-          }
-          dateKey = key;
-        } else if (lower === 'content-length') {
-          contentLengthKeys.push(key);
-        }
-      }
-      if (dateKey === undefined) {
-        return { ok: false, reason: 'missing-date' };
-      }
-      rawDate = headers[dateKey];
-      for (const key of contentLengthKeys) {
-        rawContentLengths.push(headers[key]);
-      }
+    const fields = indexHeaderFields(headers, ['date', 'content-length']);
+    const dates = fields.own.get('date') ?? [];
+    if (dates.length > 1) {
+      return { ok: false, reason: 'duplicate-date' };
     }
-
+    const rawDate = fields.get === undefined ? dates[0]?.() : readViaGetter(fields, 'date', 'Date');
+    const dateMissing = fields.get === undefined ? dates.length === 0 : rawDate === undefined || rawDate === null;
+    if (dateMissing) {
+      return { ok: false, reason: 'missing-date' };
+    }
+    const rawContentLengths = readContentLengthValues(fields);
     if (typeof rawDate !== 'string') {
       return { ok: false, reason: 'invalid-date' };
     }
-    // 拒绝数组头值，不访问元素或递归展开不可信的嵌套结构。
-    if (rawContentLengths.some(Array.isArray)) {
-      return { ok: false, reason: 'invalid-headers' };
-    }
-
     const lengthCheck = inspectContentLengthValues(rawContentLengths);
-    if (lengthCheck.exceedsLimit) {
-      return { ok: false, reason: 'payload-too-large' };
+    if (!lengthCheck.ok) {
+      return lengthCheck;
     }
 
     const timestampMs = parseHttpDate(rawDate, receivedAtMs);

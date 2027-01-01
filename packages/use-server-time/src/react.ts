@@ -5,5 +5,6 @@ export type {
   ServerTimeClock,
   ServerTimeListener,
   ServerTimeSnapshot,
+  ServerTimeSyncOptions,
   WebServerTimeClock,
 } from './react/index.js';

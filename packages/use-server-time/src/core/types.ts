@@ -5,6 +5,11 @@ export type ServerTimeSnapshot = Readonly<{
 
 export type ServerTimeListener = () => void;
 
+export interface ServerTimeSyncOptions {
+  readonly timestampHeader?: string;
+  readonly getTimestampFromBody?: (data: unknown) => number | undefined;
+}
+
 export interface ServerTimeClock {
   now(): number;
   getSnapshot(): ServerTimeSnapshot;
@@ -38,20 +43,30 @@ export interface CoreClockOptions {
   tickIntervalMs?: number;
 }
 
-export interface InternalSampleInput {
-  serverTimeMs: number;
-  sampleReferenceMs?: number;
-  kind?: 'manual' | 'auto';
-  requestStartSeq?: number;
-  restartTicker?: boolean;
+export type AutoSampleCandidate = Readonly<{ kind: 'timestamp' | 'date'; timestampMs: number }>;
+
+export interface AutoSampleBinding {
+  readonly identity: symbol;
 }
 
-export interface InternalHeadersSampleOptions {
-  sampleReferenceMs?: number;
-  kind?: 'manual' | 'auto';
-  requestStartSeq?: number;
-  restartTicker?: boolean;
-  canCommit?: () => boolean;
+export interface AutoSampleRequest {
+  readonly identity: symbol;
+}
+
+export interface AutoSampleCommitOptions {
+  /** 已经核实的来源。缺省时使用请求起点对应的来源。 */
+  readonly source?: string | object;
+  /** 仅用于可以可靠归属本次请求的接收时间。 */
+  readonly sampleReferenceMs?: number;
+  readonly restartTicker?: boolean;
+  readonly canCommit?: () => boolean;
+}
+
+export interface AutoSampleObservation {
+  readonly receivedAtMs: number;
+  readonly referenceMs: number;
+  readonly monotonicOrigin: number | undefined;
+  commit(candidate: AutoSampleCandidate, options?: AutoSampleCommitOptions): boolean;
 }
 
 export interface LiveCalibrationEvent {
@@ -88,8 +103,10 @@ export interface CoreClockInternal {
   getMonotonicOrigin(): number | undefined;
   isMonotonicActive(): boolean;
   applyCachedOffset(offsetMs: number, canCommit?: () => boolean): boolean;
-  applySample(input: InternalSampleInput, canCommit?: () => boolean): boolean;
-  applyHeaders(headers: unknown, options?: InternalHeadersSampleOptions): boolean;
+  createAutoSampleBinding(): AutoSampleBinding;
+  releaseAutoSampleBinding(binding: AutoSampleBinding): void;
+  beginAutoRequest(binding: AutoSampleBinding, source?: string | object): AutoSampleRequest | undefined;
+  observeAutoSample(binding: AutoSampleBinding, request?: AutoSampleRequest): AutoSampleObservation | undefined;
   refreshNow(options?: { restartTicker?: boolean }): boolean;
   switchReferenceClock(nextClock: ReferenceClock): void;
   onLiveCalibrated(listener: (event: LiveCalibrationEvent) => void): () => void;

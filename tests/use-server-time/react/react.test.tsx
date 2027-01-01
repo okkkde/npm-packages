@@ -3,6 +3,7 @@ import { StrictMode, act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerTimeSnapshot } from '../../../packages/use-server-time/src/react.js';
+import { bindJsdomStorage } from '../browser/jsdom-storage.js';
 
 type CoreModule = typeof import('../../../packages/use-server-time/src/core/index.js');
 type RootModule = typeof import('../../../packages/use-server-time/src/index.js');
@@ -34,6 +35,7 @@ describe('React 19 /react 入口生命周期与严格模式验证（task 3.4）'
     Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
     vi.useFakeTimers();
     vi.setSystemTime(BASE_TIME);
+    bindJsdomStorage();
     sessionStorage.clear();
     localStorage.clear();
     vi.stubGlobal('performance', {

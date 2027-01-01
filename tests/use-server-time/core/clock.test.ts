@@ -5,6 +5,7 @@ import {
   getCoreClockInternal,
 } from '../../../packages/use-server-time/src/core/index.js';
 import type {
+  AutoSampleCandidate,
   LiveCalibrationEvent,
   MonotonicReading,
   ReferenceClock,
@@ -537,50 +538,38 @@ describe('核心时钟状态机、订阅与参考时钟（2.1）', () => {
     expect(publicClock.now()).toBe(1_760_399_996_000);
     expect(publicClock.getSnapshot().isRelativeAccurate).toBe(false);
 
-    // 发起自动请求时记录代次 seq = 0
-    const reqSeq = internal.getCalibrationSeq();
-    // 在途期间发生一次主动实时样本
+    const binding = internal.createAutoSampleBinding();
+    expect(internal.getCalibrationSeq()).toBe(0);
+    const requests = Array.from({ length: 3 }, () => internal.beginAutoRequest(binding));
+    expect(requests).not.toContain(undefined);
+
+    // 在途期间发生一次主动实时样本。
     ref.advanceBoth(500);
     expect(publicClock.syncByTimestamp(1_760_400_010_000)).toBe(true);
     expect(publicClock.getSnapshot().isRelativeAccurate).toBe(true);
 
-    // 缓存不得覆盖已有实时样本
     expect(internal.applyCachedOffset(999_999)).toBe(false);
     expect(publicClock.now()).toBe(1_760_400_010_000);
 
-    // 自动请求无更晚 sampleReferenceMs 证据时，不得覆盖主动样本
-    expect(
-      internal.applySample({
-        serverTimeMs: 1_760_400_001_000,
-        kind: 'auto',
-        requestStartSeq: reqSeq,
-      }),
-    ).toBe(false);
+    const arrival = internal.observeAutoSample(binding, requests[0]);
+    expect(arrival?.commit({ kind: 'timestamp', timestampMs: 1_760_400_001_000 })).toBe(false);
     expect(publicClock.now()).toBe(1_760_400_010_000);
 
-    // 仅当可靠时序 sampleReferenceMs 严格晚于上次主动样本且不超过当前时刻时允许覆盖
-    ref.advanceBoth(500);
-    const currentRef = internal.getReferenceNow();
-    expect(currentRef).toBeDefined();
-    if (currentRef !== undefined) {
-      expect(
-        internal.applySample({
-          serverTimeMs: 1_760_400_020_000,
-          sampleReferenceMs: currentRef + 1,
-          kind: 'auto',
-          requestStartSeq: reqSeq,
-        }),
-      ).toBe(false);
+    ref.advanceBoth(499);
+    const future = internal.observeAutoSample(binding, requests[1]);
+    const newer = internal.observeAutoSample(binding, requests[2]);
+    if (future === undefined || newer === undefined) throw new Error('应能观测两份在途响应');
+    const candidate = { kind: 'timestamp', timestampMs: 1_760_400_020_000 } satisfies AutoSampleCandidate;
+    expect(future.commit(candidate, { sampleReferenceMs: future.referenceMs + 1 })).toBe(false);
+    expect(newer.commit(candidate, { sampleReferenceMs: newer.referenceMs })).toBe(false);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(publicClock.now()).toBe(1_760_400_010_499);
 
-      expect(
-        internal.applySample({
-          serverTimeMs: 1_760_400_020_000,
-          sampleReferenceMs: currentRef,
-          kind: 'auto',
-          requestStartSeq: reqSeq,
-        }),
-      ).toBe(true);
-      expect(publicClock.now()).toBe(1_760_400_020_000);
-    }
+    ref.advanceBoth(30_000 - 499);
+    const freshRequest = internal.beginAutoRequest(binding);
+    const fresh = internal.observeAutoSample(binding, freshRequest);
+    if (freshRequest === undefined || fresh === undefined) throw new Error('应能观测保护截止后的新请求');
+    expect(fresh.commit(candidate, { sampleReferenceMs: fresh.referenceMs })).toBe(true);
+    expect(publicClock.now()).toBe(1_760_400_020_000);
   });
 });

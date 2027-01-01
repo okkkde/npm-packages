@@ -1,9 +1,9 @@
-import type { ServerTimeClock } from '../core/index.js';
+import type { ServerTimeClock, ServerTimeSyncOptions } from '../core/index.js';
 
 export type MiniProgramBehavior = string;
 
 export interface MiniProgramServerTimeClock extends ServerTimeClock {
-  syncByWxRequest(): (() => void) | undefined;
+  syncByWxRequest(options?: ServerTimeSyncOptions): (() => void) | undefined;
   bindPages(): (() => void) | undefined;
 }
 

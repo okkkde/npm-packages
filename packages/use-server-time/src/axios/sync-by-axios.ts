@@ -1,12 +1,14 @@
 import {
   bindCoreClockInternal,
   createCoreClockBundle,
-  extractDateHeader,
-  getCoreClockInternal,
   isRecordLike,
   isSafeNonNegativeInteger,
+  normalizeHttpOrigin,
 } from '../core/index.js';
-import type { CoreClockOptions, ServerTimeClock } from '../core/index.js';
+import type { AutoSampleBinding, CoreClockInternal, CoreClockOptions, ServerTimeSyncOptions } from '../core/index.js';
+import { selectAutomaticResponseCandidate } from '../core/response.js';
+import { equalServerTimeSyncOptions, normalizeServerTimeSyncOptions } from '../core/sync-options.js';
+import type { NormalizedServerTimeSyncOptions } from '../core/sync-options.js';
 import type {
   AxiosLike,
   AxiosResponseInterceptorManagerLike,
@@ -19,6 +21,9 @@ type CallbackPresence = 'present' | 'absent' | 'unavailable' | 'error';
 interface AxiosBinding {
   readonly manager: AxiosResponseInterceptorManagerLike;
   readonly fulfilled: <R>(response: R) => R;
+  readonly options: NormalizedServerTimeSyncOptions;
+  readonly sampleBinding: AutoSampleBinding;
+  seenResponses: WeakSet<object> | undefined;
   id?: number;
   phase: 'installing' | 'active' | 'inactive';
   requiresIdentity: boolean;
@@ -83,45 +88,38 @@ function checkCallbackPresence(binding: AxiosBinding, onMatch?: () => void): Cal
   return found ? 'present' : 'absent';
 }
 
-export function extractAxiosResponseHeaders(response: unknown): unknown {
-  if (!isRecordLike(response)) {
-    return undefined;
-  }
+function resolveAxiosOrigin(response: Record<string, unknown>): string | undefined {
   try {
-    return response['headers'];
+    const request = response['request'];
+    if (isRecordLike(request)) {
+      const browserUrl = request['responseURL'];
+      const nodeResponse = request['res'];
+      const nodeUrl = isRecordLike(nodeResponse) ? nodeResponse['responseUrl'] : undefined;
+      const hasBrowserUrl = browserUrl !== undefined && browserUrl !== '';
+      if (nodeUrl !== undefined && nodeUrl !== '') {
+        const origin = normalizeHttpOrigin(nodeUrl);
+        return !hasBrowserUrl || normalizeHttpOrigin(browserUrl) === origin ? origin : undefined;
+      }
+      if (hasBrowserUrl) return normalizeHttpOrigin(browserUrl);
+    }
+
+    const config = response['config'];
+    if (!isRecordLike(config)) return undefined;
+    const url = config['url'];
+    const baseURL = config['baseURL'];
+    if (typeof url !== 'string' || /[\u0000-\u0020\u007f\\]/u.test(url)) return undefined;
+    if (config['allowAbsoluteUrls'] === false && baseURL) return normalizeHttpOrigin(baseURL);
+    if (/^[a-z][a-z\d+.-]*:/i.test(url) || url.startsWith('//')) {
+      return normalizeHttpOrigin(url);
+    }
+    return normalizeHttpOrigin(baseURL);
   } catch {
     return undefined;
   }
 }
 
-export function syncClockByAxiosResponse(
-  clock: ServerTimeClock,
-  response: unknown,
-  canCommit?: () => boolean,
-): boolean {
-  const headers = extractAxiosResponseHeaders(response);
-  if (headers === undefined) {
-    return false;
-  }
-  try {
-    if (canCommit === undefined) {
-      return clock.syncByHeaders(headers);
-    }
-    const internal = getCoreClockInternal(clock);
-    if (internal !== undefined) {
-      return internal.applyHeaders(headers, { canCommit });
-    }
-    // 没有关联内部时钟的结构化实现也须先读取完整样本，再复核绑定。
-    const parsed = extractDateHeader(headers);
-    return parsed.ok && canCommit() && clock.syncByTimestamp(parsed.timestampMs);
-  } catch {
-    return false;
-  }
-}
-
-export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) => () => void {
+export function createAxiosBinder(internal: CoreClockInternal): WebServerTimeClock['syncByAxios'] {
   const bindingsByManager = new WeakMap<object, AxiosBinding>();
-  const internal = getCoreClockInternal(clock);
 
   function ejectOwnCallback(binding: AxiosBinding, id: number): void {
     const { manager } = binding;
@@ -151,12 +149,15 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
       return;
     }
     binding.phase = 'inactive';
+    // 已释放的句柄仍可能持有该绑定，立即断开对去重表的引用。
+    binding.seenResponses = undefined;
     binding.refCount = 0;
 
     if (bindingsByManager.get(binding.manager) === binding) {
       bindingsByManager.delete(binding.manager);
     }
 
+    internal.releaseAutoSampleBinding(binding.sampleBinding);
     binding.unregisterDisposer?.();
     binding.unregisterDisposer = undefined;
     if (shouldAttemptEject && binding.id !== undefined) {
@@ -165,7 +166,7 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
   }
 
   function isCurrent(binding: AxiosBinding): boolean {
-    return binding.phase === 'active' && bindingsByManager.get(binding.manager) === binding && !internal?.isDisposed();
+    return binding.phase === 'active' && bindingsByManager.get(binding.manager) === binding && !internal.isDisposed();
   }
 
   function verifyBinding(binding: AxiosBinding): boolean {
@@ -196,10 +197,11 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
     };
   }
 
-  return function syncByAxios(client: AxiosLike): () => void {
+  return function syncByAxios(client: AxiosLike, options?: ServerTimeSyncOptions): () => void {
+    const normalizedOptions = normalizeServerTimeSyncOptions(options);
     const manager = extractResponseManager(client);
 
-    if (internal !== undefined && internal.isDisposed()) {
+    if (internal.isDisposed()) {
       return () => {};
     }
 
@@ -207,11 +209,14 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
     if (existing !== undefined) {
       if (existing.phase === 'active') verifyBinding(existing);
       // 枚举期间可能重入释放或重新安装，不能再直接复用旧引用。
-      if (internal?.isDisposed()) {
+      if (internal.isDisposed()) {
         return () => {};
       }
       const current = bindingsByManager.get(manager);
       if (current !== undefined) {
+        if (!equalServerTimeSyncOptions(current.options, normalizedOptions)) {
+          throw new TypeError('Axios response interceptor is already bound with different server time options');
+        }
         current.refCount += 1;
         return createHandle(current);
       }
@@ -219,8 +224,30 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
 
     const canCommit = (): boolean => verifyBinding(binding);
     const fulfilled = <R>(response: R): R => {
-      if (canCommit()) {
-        syncClockByAxiosResponse(clock, response, canCommit);
+      if (
+        !isCurrent(binding) ||
+        !isRecordLike(response) ||
+        binding.seenResponses === undefined ||
+        binding.seenResponses.has(response)
+      ) {
+        return response;
+      }
+      // 核验宿主和读取参考钟都可能同步重派同一个对象。
+      binding.seenResponses.add(response);
+      try {
+        const observation = internal.observeAutoSample(binding.sampleBinding);
+        if (observation === undefined || !canCommit()) return response;
+        const candidate = selectAutomaticResponseCandidate({
+          readHeaders: () => response['headers'],
+          readBody: () => response['data'],
+          options: binding.options,
+          receivedAtMs: observation.receivedAtMs,
+        });
+        if ((candidate.kind === 'date' || candidate.kind === 'timestamp') && isCurrent(binding)) {
+          observation.commit(candidate, { source: resolveAxiosOrigin(response), canCommit });
+        }
+      } catch {
+        // 校时异常不改变成功响应。
       }
       return response;
     };
@@ -228,6 +255,9 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
     const binding: AxiosBinding = {
       manager,
       fulfilled,
+      options: normalizedOptions,
+      sampleBinding: internal.createAutoSampleBinding(),
+      seenResponses: new WeakSet(),
       phase: 'installing',
       requiresIdentity: false,
       refCount: 1,
@@ -247,16 +277,14 @@ export function createAxiosBinder(clock: ServerTimeClock): (client: AxiosLike) =
       throw error;
     }
 
-    if (bindingsByManager.get(manager) !== binding || internal?.isDisposed()) {
+    if (bindingsByManager.get(manager) !== binding || internal.isDisposed()) {
       deactivateBinding(binding, true);
       return () => {};
     }
     binding.phase = 'active';
-    if (internal !== undefined) {
-      binding.unregisterDisposer = internal.registerDisposer(() => {
-        deactivateBinding(binding, true);
-      });
-    }
+    binding.unregisterDisposer = internal.registerDisposer(() => {
+      deactivateBinding(binding, true);
+    });
 
     return createHandle(binding);
   };
@@ -268,7 +296,7 @@ export function createWebClockBundle(options?: CoreClockOptions): {
   internal: ReturnType<typeof createCoreClockBundle>['internal'];
 } {
   const { publicClock, disposableClock, internal } = createCoreClockBundle(options);
-  const syncByAxios = createAxiosBinder(publicClock);
+  const syncByAxios = createAxiosBinder(internal);
 
   const webPublicClock: WebServerTimeClock = {
     now: publicClock.now,

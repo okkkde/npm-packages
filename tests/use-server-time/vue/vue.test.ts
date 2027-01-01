@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { createApp, defineComponent, effectScope, h, nextTick } from 'vue';
+import type { ServerTimeSyncOptions as RootSyncOptions } from '../../../packages/use-server-time/src/index.js';
+import type { ServerTimeSyncOptions as ReactSyncOptions } from '../../../packages/use-server-time/src/react.js';
+import type {
+  ServerTimeSyncOptions as VueSyncOptions,
+  UseServerTimeReturn,
+} from '../../../packages/use-server-time/src/vue.js';
+import { bindJsdomStorage } from '../browser/jsdom-storage.js';
 
 type CoreModule = typeof import('../../../packages/use-server-time/src/core/index.js');
 type RootModule = typeof import('../../../packages/use-server-time/src/index.js');
@@ -34,6 +41,7 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(BASE_TIME);
+    bindJsdomStorage();
     sessionStorage.clear();
     localStorage.clear();
     vi.stubGlobal('performance', {
@@ -57,8 +65,8 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
 
     const { rootMod, vueMod, reactMod } = await loadFreshEntries();
 
-    const publicNames = ['serverTime', 'syncByAxiosResponse', 'useServerTime'];
-    for (const entry of [rootMod, vueMod]) {
+    const publicNames = ['serverTime', 'useServerTime'];
+    for (const entry of [rootMod, vueMod, reactMod]) {
       expect(Object.keys(entry).sort()).toEqual(publicNames);
       expect('createServerTime' in entry).toBe(false);
       expect('dispose' in entry.serverTime).toBe(false);
@@ -66,7 +74,11 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
     expect(rootMod.serverTime).toBe(vueMod.serverTime);
     expect(rootMod.serverTime).toBe(reactMod.serverTime);
     expect(rootMod.useServerTime).toBe(vueMod.useServerTime);
-    expect(rootMod.syncByAxiosResponse).toBe(vueMod.syncByAxiosResponse);
+    expectTypeOf<keyof RootModule>().toEqualTypeOf<keyof VueModule>();
+    expectTypeOf<keyof RootModule>().toEqualTypeOf<'serverTime' | 'useServerTime'>();
+    expectTypeOf<keyof UseServerTimeReturn>().toEqualTypeOf<'time' | 'isRelativeAccurate' | 'stop'>();
+    expectTypeOf<RootSyncOptions>().toEqualTypeOf<VueSyncOptions>();
+    expectTypeOf<RootSyncOptions>().toEqualTypeOf<ReactSyncOptions>();
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(addDocSpy).not.toHaveBeenCalled();
@@ -77,23 +89,40 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
     getStorageSpy.mockRestore();
   });
 
-  it('旧两种解构：仅取 syncByAxiosResponse 或 stop 不激活订阅与联网，首取 time/isRelativeAccurate 才激活', async () => {
+  it('仅取 stop 和客户端安全手动传头不激活平台，首取 time/isRelativeAccurate 才激活', async () => {
     const { coreMod, rootMod } = await loadFreshEntries();
     const internal = coreMod.getCoreClockInternal(rootMod.serverTime);
     expect(internal).toBeDefined();
 
-    // 旧解构 1：仅取 syncByAxiosResponse 与 stop
-    const { syncByAxiosResponse, stop } = rootMod.useServerTime();
+    const state = rootMod.useServerTime();
+    const { stop } = state;
+    expect('syncByAxiosResponse' in state).toBe(false);
     await flushMicrotasks();
 
     expect(internal?.getSubscriberCount()).toBe(0);
     expect(internal?.hasActiveTimer()).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // 调用 syncByAxiosResponse 仅校时，不启动定时器也不触发 HEAD
-    syncByAxiosResponse({
+    const passResponse = <R extends { readonly headers: unknown }>(response: R): R => {
+      try {
+        rootMod.serverTime.syncByHeaders(response.headers);
+      } catch {
+        // 读取失败不影响业务响应。
+      }
+      return response;
+    };
+    const unreadableResponse = {
+      get headers(): unknown {
+        throw new Error('取头失败');
+      },
+    };
+    const initial = rootMod.serverTime.getSnapshot();
+    expect(passResponse(unreadableResponse)).toBe(unreadableResponse);
+    expect(rootMod.serverTime.getSnapshot()).toBe(initial);
+    const response = {
       headers: { date: new Date(BASE_TIME + 30_000).toUTCString() },
-    });
+    };
+    expect(passResponse(response)).toBe(response);
     await flushMicrotasks();
     expect(rootMod.serverTime.now()).toBe(BASE_TIME + 30_000);
     expect(rootMod.serverTime.getSnapshot().isRelativeAccurate).toBe(true);
@@ -101,9 +130,8 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     stop();
 
-    // 旧解构 2：取 time 与 isRelativeAccurate，首次读取即激活且跳过已实时校准的初始 HEAD
-    const state = rootMod.useServerTime();
-    const { time, isRelativeAccurate } = state;
+    const next = rootMod.useServerTime();
+    const { time, isRelativeAccurate } = next;
     await flushMicrotasks();
 
     expect(internal?.getSubscriberCount()).toBe(1);
@@ -112,7 +140,7 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
     expect(isRelativeAccurate.value).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    state.stop();
+    next.stop();
     expect(internal?.getSubscriberCount()).toBe(0);
     expect(internal?.hasActiveTimer()).toBe(false);
   });
@@ -368,7 +396,7 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
       expect(a.isRelativeAccurate).not.toBe(b.isRelativeAccurate);
       expect(a.time.value).toBe(0);
       expect(a.isRelativeAccurate.value).toBe(false);
-      a.syncByAxiosResponse({ headers: { date: new Date(BASE_TIME + 10_000).toUTCString() } });
+      expect(Object.keys(a).sort()).toEqual(['isRelativeAccurate', 'stop', 'time']);
       a.stop();
       expect(internal?.hasLiveCalibration()).toBe(false);
       expect(internal?.getSubscriberCount()).toBe(0);
@@ -382,6 +410,7 @@ describe('Vue 3 根入口与 /vue 子入口验证（task 3.3）', () => {
       const c = vueMod.useServerTime();
       expect(c.time.value).toBe(0);
       expect(c.isRelativeAccurate.value).toBe(false);
+      expect(Object.keys(c).sort()).toEqual(['isRelativeAccurate', 'stop', 'time']);
       expect(internal?.getSubscriberCount()).toBe(0);
     } finally {
       vi.stubGlobal('window', originalWindow);

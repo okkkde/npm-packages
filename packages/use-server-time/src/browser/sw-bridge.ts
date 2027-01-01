@@ -1,18 +1,14 @@
 import { isObjectRecord, isValidTimestampMs } from '../core/index.js';
+import type { AutoSampleObservation } from '../core/index.js';
 import type { BrowserDocumentLike, BrowserLocationLike, BrowserServiceWorkerContainerLike } from './types.js';
 
 export function resolveBaseDirectoryPath(
   doc: BrowserDocumentLike | undefined,
   loc: BrowserLocationLike | undefined,
 ): string | undefined {
-  const baseCandidate =
-    doc !== undefined && typeof doc.baseURI === 'string' && doc.baseURI.length > 0
-      ? doc.baseURI
-      : loc !== undefined && typeof loc.href === 'string' && loc.href.length > 0
-        ? loc.href
-        : undefined;
-
-  if (baseCandidate === undefined) {
+  const documentBase = doc?.baseURI;
+  const baseCandidate = typeof documentBase === 'string' && documentBase.length > 0 ? documentBase : loc?.href;
+  if (typeof baseCandidate !== 'string' || baseCandidate.length === 0) {
     return undefined;
   }
 
@@ -63,7 +59,8 @@ export function attachServiceWorkerBridge(
   getServiceWorker: () => BrowserServiceWorkerContainerLike | undefined,
   getDocument: () => BrowserDocumentLike | undefined,
   getLocation: () => BrowserLocationLike | undefined,
-  onValidTime: (serverTimeMs: number) => void,
+  observe: () => AutoSampleObservation | undefined,
+  isCurrent: () => boolean,
 ): () => void {
   let container: BrowserServiceWorkerContainerLike | undefined = undefined;
   try {
@@ -71,28 +68,54 @@ export function attachServiceWorkerBridge(
   } catch {
     return () => {};
   }
-  if (
-    container === undefined ||
-    typeof container.addEventListener !== 'function' ||
-    typeof container.removeEventListener !== 'function'
-  ) {
+  if (container === undefined) {
     return () => {};
   }
+  const workerContainer = container;
 
+  let attached = false;
   let detached = false;
-  const handleMessage = (event: unknown): void => {
-    if (detached) return;
-    let controller: unknown = undefined;
-    try {
-      controller = container?.controller;
-    } catch {
-      return;
-    }
+  let nextWorkerId = 0;
+  const workerIds = new WeakMap<object, number>();
+  const observedEvents = new WeakSet<object>();
+  const readExpectedType = (): string | undefined => {
     const baseDirPath = resolveBaseDirectoryPath(getDocument(), getLocation());
-    const expectedType = baseDirPath !== undefined ? `${baseDirPath}server-time` : undefined;
-    const swTime = extractValidServiceWorkerTime(event, controller, expectedType);
-    if (swTime !== undefined) {
-      onValidTime(swTime);
+    return baseDirPath !== undefined ? `${baseDirPath}server-time` : undefined;
+  };
+  const handleMessage = (event: unknown): void => {
+    if (!attached || detached || !isCurrent() || !isObjectRecord(event) || observedEvents.has(event)) return;
+    observedEvents.add(event);
+    try {
+      const observation = observe();
+      if (observation === undefined || detached || !isCurrent()) return;
+      const controller = workerContainer.controller;
+      if (!isObjectRecord(controller)) return;
+      const expectedType = readExpectedType();
+      if (expectedType === undefined) return;
+      const timestampMs = extractValidServiceWorkerTime(event, controller, expectedType);
+      if (timestampMs === undefined) return;
+      let workerId = workerIds.get(controller);
+      if (workerId === undefined) {
+        workerId = ++nextWorkerId;
+        workerIds.set(controller, workerId);
+      }
+      observation.commit(
+        { kind: 'timestamp', timestampMs },
+        {
+          source: `${workerId}:${expectedType}`,
+          restartTicker: true,
+          canCommit: () =>
+            !detached &&
+            isCurrent() &&
+            readExpectedType() === expectedType &&
+            getServiceWorker() === workerContainer &&
+            workerContainer.controller === controller &&
+            !detached &&
+            isCurrent(),
+        },
+      );
+    } catch {
+      // 消息或宿主属性读取失败不影响校时之外的监听器。
     }
   };
 
@@ -102,13 +125,19 @@ export function attachServiceWorkerBridge(
     }
     detached = true;
     try {
-      container?.removeEventListener('message', handleMessage);
+      workerContainer.removeEventListener('message', handleMessage);
     } catch {
       // 忽略清理阶段异常
     }
   };
   try {
-    container.addEventListener('message', handleMessage);
+    if (
+      typeof workerContainer.addEventListener === 'function' &&
+      typeof workerContainer.removeEventListener === 'function'
+    ) {
+      workerContainer.addEventListener('message', handleMessage);
+      attached = true;
+    }
   } catch {
     detach();
   }

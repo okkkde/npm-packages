@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -14,8 +14,10 @@ import {
 import http from 'node:http';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 
+const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '../../..');
 const pkgDir = join(repoRoot, 'packages/use-server-time');
@@ -23,6 +25,9 @@ const clientName = 'Codex';
 const testAppId = 'wx7165d9beabb36190';
 const expectedServerDateHeader = 'Wed, 15 Jan 2025 12:00:00 GMT';
 const expectedServerEpochMs = Date.parse(expectedServerDateHeader);
+const expectedHeaderMs = expectedServerEpochMs + 120_123;
+const expectedBodyMs = expectedServerEpochMs + 240_456;
+const protectionMs = 30_000;
 const consoleProbe = `use-server-time DevTools console 取证探针 ${randomUUID()}`;
 
 function getPnpmEnv() {
@@ -75,9 +80,7 @@ function parseJsonFromMixedOutput(text) {
   return JSON.parse(text.slice(firstBrace, lastBrace + 1));
 }
 
-function runWechatIde(toolName, args = [], allowFail = false) {
-  const fullArgs = ['-c', clientName, toolName, ...args];
-  const res = runCmd('wechatide', fullArgs);
+function readWechatIdeResult(toolName, res, allowFail) {
   const combined = `${res.stdout}\n${res.stderr}`;
   if (res.status !== 0 && !allowFail) {
     throw new Error(`[wechatide ${toolName}] 失败 (exit=${String(res.status)}):\n${combined}`);
@@ -94,6 +97,24 @@ function runWechatIde(toolName, args = [], allowFail = false) {
     }
     throw err;
   }
+}
+
+function runWechatIde(toolName, args = [], allowFail = false) {
+  return readWechatIdeResult(toolName, runCmd('wechatide', ['-c', clientName, toolName, ...args]), allowFail);
+}
+
+async function runWechatIdeAsync(toolName, args = [], allowFail = false) {
+  const fullArgs = ['-c', clientName, toolName, ...args];
+  let result;
+  try {
+    // 等待触发或查询小程序时，本机校时服务仍须处理请求。
+    const output = await execFileAsync('wechatide', fullArgs, { timeout: 120_000, maxBuffer: 1024 * 1024 });
+    result = { ...output, status: 0 };
+  } catch (error) {
+    if (typeof error?.code !== 'number') throw error;
+    result = { stdout: error.stdout, stderr: error.stderr, status: error.code };
+  }
+  return readWechatIdeResult(toolName, result, allowFail);
 }
 
 function extractConsoleText(res) {
@@ -205,14 +226,29 @@ function measureFile(filePath) {
 function startLocalTimeServer() {
   return new Promise((resolvePromise, rejectPromise) => {
     let requestCount = 0;
+    const requestsByToken = new Map();
     const server = http.createServer((req, res) => {
       requestCount += 1;
+      const { pathname, searchParams } = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const token = searchParams.get('token');
+      if (pathname === '/time' && token !== null) {
+        const trace = { receivedAtMs: Date.now() };
+        const requests = requestsByToken.get(token) ?? [];
+        requests.push(trace);
+        requestsByToken.set(token, requests);
+        res.once('finish', () => {
+          trace.finishedAtMs = Date.now();
+        });
+      }
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         Date: expectedServerDateHeader,
+        'X-Server-Ms': String(expectedHeaderMs),
         'Cache-Control': 'no-store',
       });
-      res.end(JSON.stringify({ ok: true, seq: requestCount, path: req.url ?? '/' }));
+      res.end(
+        JSON.stringify({ ok: true, seq: requestCount, path: req.url ?? '/', token, meta: [{ ms: expectedBodyMs }] }),
+      );
     });
     server.on('error', rejectPromise);
     server.listen(0, '127.0.0.1', () => {
@@ -224,7 +260,8 @@ function startLocalTimeServer() {
       resolvePromise({
         server,
         port: address.port,
-        getRequestCount: () => requestCount,
+        getRequestCount: (token) => (token === undefined ? requestCount : (requestsByToken.get(token)?.length ?? 0)),
+        getRequestTrace: (token) => requestsByToken.get(token) ?? [],
       });
     });
   });
@@ -298,6 +335,8 @@ App({
     syncByWxRequestEnabled: false,
     behaviorLifecycleLog: [],
     requestDoneCount: 0,
+    requestScenarioCount: 0,
+    requestScenarios: Object.create(null),
     lastRequestError: null,
   },
   onLaunch() {
@@ -327,22 +366,75 @@ App({
     }
     this.triggerTimeSync();
   },
-  triggerTimeSync() {
-    const that = this;
-    return new Promise((resolve) => {
-      wx.request({
-        url: 'http://127.0.0.1:' + that.globalData.serverPort + '/time',
-        method: 'GET',
-        success(res) {
-          that.globalData.requestDoneCount += 1;
-          resolve({ ok: true, statusCode: res.statusCode, dateHeader: res.header && (res.header.Date || res.header.date) });
-        },
-        fail(err) {
-          that.globalData.lastRequestError = err && err.errMsg ? err.errMsg : String(err);
-          resolve({ ok: false, error: that.globalData.lastRequestError });
-        },
-      });
+  triggerTimeSync(mode = 'none') {
+    const state = this.globalData;
+    state.requestScenarioCount += 1;
+    const token = state.launchId + ' / ' + mode + ' / ' + state.requestScenarioCount;
+    const result = {
+      mode,
+      token,
+      callbacks: [],
+      timing: [],
+      selectorCalls: 0,
+      selectorSawCallbackData: false,
+      completed: false,
+    };
+    state.requestScenarios[mode] = result;
+    let selectedData;
+    if (mode !== 'none') {
+      const options = {};
+      if (mode === 'header' || mode === 'both') options.timestampHeader = 'x-server-ms';
+      if (mode === 'body' || mode === 'both') {
+        options.getTimestampFromBody = (data) => {
+          result.selectorCalls += 1;
+          selectedData = data;
+          return data.meta[0].ms;
+        };
+      }
+      const previousRelease = this._stopWxRequest;
+      if (typeof previousRelease === 'function') previousRelease();
+      this._stopWxRequest = serverTime.syncByWxRequest(options);
+    }
+    result.bound = typeof this._stopWxRequest === 'function';
+    const record = (event, atMs, header) => {
+      const millisecondsHeaders = Object.entries(header || {}).filter(([name]) => name.toLowerCase() === 'x-server-ms');
+      result.timing.push({ event, atMs, millisecondsHeaders });
+    };
+    record('request', Date.now());
+    const task = wx.request({
+      url: 'http://127.0.0.1:' + state.serverPort + '/time?token=' + encodeURIComponent(token),
+      method: 'GET',
+      success(res) {
+        const atMs = Date.now();
+        result.callbacks.push('success');
+        state.requestDoneCount += 1;
+        result.statusCode = res.statusCode;
+        result.dateHeader = res.header && (res.header.Date || res.header.date);
+        result.bodyToken = res.data && res.data.token;
+        result.bodyMs = res.data && res.data.meta[0].ms;
+        result.selectorSawCallbackData = result.selectorCalls > 0 && selectedData === res.data;
+        result.snapshot = serverTime.getSnapshot();
+        record('success', atMs, res.header);
+      },
+      fail(err) {
+        result.callbacks.push('fail');
+        record('fail', Date.now());
+        state.lastRequestError = err && err.errMsg ? err.errMsg : String(err);
+        result.error = state.lastRequestError;
+      },
+      complete() {
+        result.callbacks.push('complete');
+        record('complete', Date.now());
+        result.completed = true;
+      },
     });
+    // 产品已完成原任务上的监听注册。只追加观察，不修改参数或移除既有监听。
+    try {
+      task?.onHeadersReceived?.((event) => record('headersReceived', Date.now(), event?.header));
+    } catch (error) {
+      result.headerObserverError = String(error);
+    }
+    return token;
   },
   stopGlobalBindPages() {
     if (typeof this._stopBindPages === 'function') {
@@ -454,7 +546,11 @@ async function waitForPageReady(projectDir, expectedRoute, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   let lastInfo = null;
   while (Date.now() < deadline) {
-    const info = runWechatIde('automation_runtime_info', ['--project', projectDir, '--action', 'currentPage'], true);
+    const info = await runWechatIdeAsync(
+      'automation_runtime_info',
+      ['--project', projectDir, '--action', 'currentPage'],
+      true,
+    );
     lastInfo = info;
     const rawStr = JSON.stringify(info);
     if (info && info.ok !== false && rawStr.includes(expectedRoute)) {
@@ -465,9 +561,9 @@ async function waitForPageReady(projectDir, expectedRoute, timeoutMs = 20_000) {
   throw new Error(`等待页面 ${expectedRoute} 就绪超时，最后返回: ${JSON.stringify(lastInfo)}`);
 }
 
-function evalInMiniProgram(projectDir, fnSource) {
+async function evalInMiniProgram(projectDir, fnSource) {
   const wrapped = `function() { try { return JSON.stringify((${fnSource})()); } catch (e) { return JSON.stringify({ __evalError: String(e && e.stack ? e.stack : e) }); } }`;
-  const res = runWechatIde('automation_evaluate', ['--project', projectDir, '--fn-source', wrapped]);
+  const res = await runWechatIdeAsync('automation_evaluate', ['--project', projectDir, '--fn-source', wrapped]);
   let rawVal = res?.result?.result ?? res?.result?.value ?? res?.result;
   if (rawVal && typeof rawVal === 'object' && typeof rawVal.result === 'string') {
     rawVal = rawVal.result;
@@ -482,6 +578,45 @@ function evalInMiniProgram(projectDir, fnSource) {
   return rawVal;
 }
 
+async function verifyWxRequestMode(projectDir, localServer, mode, expectedTime, token) {
+  const source = `function() { return getApp().globalData.requestScenarios[${JSON.stringify(mode)}] || null; }`;
+  const deadline = Date.now() + 15_000;
+  let result;
+  const queries = [];
+  do {
+    const startedAtMs = Date.now();
+    result = await evalInMiniProgram(projectDir, source);
+    queries.push({ startedAtMs, finishedAtMs: Date.now() });
+    if (result?.completed) break;
+    await sleep(600);
+  } while (Date.now() < deadline);
+
+  const requestCount = localServer.getRequestCount(result?.token);
+  const serverTrace = localServer.getRequestTrace(result?.token);
+  console.log('[devtools] 校时配置回调:', JSON.stringify({ expectedTime, requestCount, queries, serverTrace, result }));
+  assert.ok(result?.completed, `${mode} 请求未完成`);
+  if (token !== undefined) assert.equal(result.token, token, `${mode} 请求应来自本次 evaluate`);
+  assert.equal(result.mode, mode);
+  assert.equal(result.bound, true);
+  assert.deepEqual(result.callbacks, ['success', 'complete']);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.dateHeader, expectedServerDateHeader);
+  assert.equal(result.bodyToken, result.token);
+  assert.equal(result.bodyMs, expectedBodyMs);
+  assert.equal(requestCount, 1, `${mode} 应发出且仅发出一次真实请求`);
+  assert.equal(result.selectorCalls, mode === 'body' ? 1 : 0);
+  assert.equal(result.selectorSawCallbackData, mode === 'body');
+  assert.equal(result.snapshot.isRelativeAccurate, true);
+  assert.ok(Math.abs(result.snapshot.time - expectedTime) < 1000, `${mode} 回调看到的样本来源与预期不符`);
+}
+
+function captureSimulator(projectDir, evidenceDir, name) {
+  const path = join(evidenceDir, name);
+  const response = runWechatIde('simulator_screenshot', ['--project', projectDir, '--path', path]);
+  assert.ok(existsSync(path) && readFileSync(path).length > 0, `微信截图文件缺失: ${JSON.stringify(response)}`);
+  console.log('[devtools] 截图:', path);
+}
+
 async function main() {
   const [option, candidate, ...extraArguments] = process.argv.slice(2);
   if (option !== undefined) {
@@ -492,6 +627,10 @@ async function main() {
   }
   const workRoot = realpathSync(mkdtempSync('/tmp/ust-wx-devtools-'));
   const packDir = join(workRoot, 'pack');
+  const evidenceDir = process.env.WX_EVIDENCE_DIR
+    ? resolve(process.env.WX_EVIDENCE_DIR)
+    : realpathSync(mkdtempSync('/tmp/ust-wx-evidence-'));
+  mkdirSync(evidenceDir, { recursive: true });
   const projectDir = join(workRoot, 'wx-project');
   mkdirSync(projectDir, { recursive: true });
 
@@ -540,12 +679,17 @@ async function main() {
     ]).stdout.trim();
 
     // 4. 打开项目窗口并执行真实 build_npm
-    runWechatIde('open_project_window', ['--project', projectDir, '--window-mode', 'liteMode']);
+    await runWechatIdeAsync('open_project_window', ['--project', projectDir, '--window-mode', 'liteMode']);
     projectOpened = true;
     windowOpened = true;
     await sleep(3000);
 
-    const buildNpmRes = runWechatIde('build_npm', ['--project', projectDir, '--compile-type', 'miniprogram']);
+    const buildNpmRes = await runWechatIdeAsync('build_npm', [
+      '--project',
+      projectDir,
+      '--compile-type',
+      'miniprogram',
+    ]);
     console.log('[devtools] build_npm 完成:', JSON.stringify(buildNpmRes.result ?? buildNpmRes));
 
     // 5. 检查真实生成的 miniprogram_npm/@okkkde/use-server-time/ 文件树与字节数
@@ -561,21 +705,40 @@ async function main() {
       `miniprogram_npm 不得包含 vue/react/axios 文件: ${builtFiles.map((f) => f.file).join(', ')}`,
     );
 
+    const installedMpDir = join(projectDir, 'node_modules/@okkkde/use-server-time/dist/miniprogram');
+    assert.deepEqual(
+      builtFiles.map(({ file }) => file.slice('miniprogram_npm/@okkkde/use-server-time/'.length)),
+      ['index.d.ts', 'index.js', 'package.json'],
+    );
+    for (const file of ['index.js', 'index.d.ts', 'package.json']) {
+      const packaged = readFileSync(join(installedMpDir, file));
+      const built = readFileSync(join(builtPkgDir, file));
+      assert.ok(built.equals(packaged), `build_npm ${file} 与同一候选包不一致`);
+      console.log(`[devtools] build_npm ${file} 字节一致 SHA256=${createHash('sha256').update(built).digest('hex')}`);
+    }
+
     // 刷新模拟器使 miniprogram_npm 生效
-    runWechatIde('simulator_refresh', ['--project', projectDir]);
+    await runWechatIdeAsync('simulator_refresh', ['--project', projectDir]);
     await waitForPageReady(projectDir, 'pages/index/index', 20_000);
     await sleep(2000);
 
     // 读取高基础库版本
-    const highSysInfo = runWechatIde('automation_runtime_info', ['--project', projectDir, '--action', 'systemInfo']);
+    const highSysInfo = await runWechatIdeAsync('automation_runtime_info', [
+      '--project',
+      projectDir,
+      '--action',
+      'systemInfo',
+    ]);
     const highSdkVersion =
       highSysInfo?.result?.systemInfo?.result?.SDKVersion ??
       highSysInfo?.result?.SDKVersion ??
       highSysInfo?.result?.data?.SDKVersion ??
       '(unknown)';
 
+    console.log('[devtools] 高基础库版本:', JSON.stringify({ devToolsVersion, highSdkVersion }));
+
     // 检查首页状态：syncByWxRequest + 无参 bindPages + 本机 HTTP Date 校时 + 自动写入
-    const indexState = evalInMiniProgram(
+    const indexState = await evalInMiniProgram(
       projectDir,
       `function() {
         const app = getApp();
@@ -612,9 +775,12 @@ async function main() {
       `首页时间应已校准到 2025-01-15，实际=${String(indexState.time)} 预期=${String(expectedServerEpochMs)}`,
     );
 
+    await verifyWxRequestMode(projectDir, localServer, 'none', expectedServerEpochMs);
+    captureSimulator(projectDir, evidenceDir, 'wx-high.jpg');
+
     // 验证秒级自动推进
     await sleep(1500);
-    const indexTick = evalInMiniProgram(
+    const indexTick = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -634,7 +800,7 @@ async function main() {
     ]);
     await waitForPageReady(projectDir, 'pages/detail/detail');
     await sleep(1200);
-    const detailState = evalInMiniProgram(
+    const detailState = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -649,7 +815,7 @@ async function main() {
     runWechatIde('automation_navigate', ['--project', projectDir, '--action', 'navigateBack', '--delta', '1']);
     await waitForPageReady(projectDir, 'pages/index/index');
     await sleep(1300);
-    const indexAfterBack = evalInMiniProgram(
+    const indexAfterBack = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -669,7 +835,7 @@ async function main() {
     ]);
     await waitForPageReady(projectDir, 'pages/tab2/tab2');
     await sleep(1200);
-    const tab2State = evalInMiniProgram(
+    const tab2State = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -680,7 +846,7 @@ async function main() {
     assert.equal(tab2State.isRelativeAccurate, true, 'tab2 页应自动收到已校准时间');
 
     // 验证逐页降级 Behavior（停止全局 bindPages 后导航至 behavior-only 页，再离开验证 onShow/onUnload 共存）
-    evalInMiniProgram(
+    await evalInMiniProgram(
       projectDir,
       `function() {
         getApp().stopGlobalBindPages();
@@ -697,7 +863,7 @@ async function main() {
     ]);
     await waitForPageReady(projectDir, 'pages/behavior-only/behavior-only');
     await sleep(1300);
-    const behaviorState1 = evalInMiniProgram(
+    const behaviorState1 = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -710,7 +876,7 @@ async function main() {
       }`,
     );
     await sleep(1300);
-    const behaviorState2 = evalInMiniProgram(
+    const behaviorState2 = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -720,7 +886,7 @@ async function main() {
     runWechatIde('automation_navigate', ['--project', projectDir, '--action', 'navigateBack', '--delta', '1']);
     await waitForPageReady(projectDir, 'pages/tab2/tab2');
     await sleep(800);
-    const behaviorLifecycleAfterUnload = evalInMiniProgram(
+    const behaviorLifecycleAfterUnload = await evalInMiniProgram(
       projectDir,
       `function() { return getApp().globalData.behaviorLifecycleLog.slice(); }`,
     );
@@ -743,24 +909,51 @@ async function main() {
     console.log('[devtools] 高版本正常路径控制台原始返回:', JSON.stringify(highConsole?.result));
     assertSuccessfulBindPagesConsole(highConsole, indexState.launchId);
 
+    // 毫秒样本有 30 秒保护。等前次真实请求完成后再计时，使三种配置各自验证采纳。
+    for (const [index, [mode, expectedTime]] of [
+      ['header', expectedHeaderMs],
+      ['body', expectedBodyMs],
+      ['both', expectedHeaderMs],
+    ].entries()) {
+      if (index > 0) await sleep(protectionMs);
+      const requestCountBefore = localServer.getRequestCount();
+      const startedAtMs = Date.now();
+      const token = await evalInMiniProgram(
+        projectDir,
+        `function() {
+        return getApp().triggerTimeSync(${JSON.stringify(mode)});
+      }`,
+      );
+      console.log('[devtools] 校时触发:', JSON.stringify({ mode, token, startedAtMs, finishedAtMs: Date.now() }));
+      assert.equal(typeof token, 'string');
+      assert.ok(token.startsWith(indexState.launchId + ' / ' + mode + ' / '));
+      await verifyWxRequestMode(projectDir, localServer, mode, expectedTime, token);
+      assert.equal(localServer.getRequestCount() - requestCountBefore, 1, `${mode} 无额外 HTTP 请求`);
+    }
+
     // 6. 4.6 真实低基础库（2.33.0，处于 2.9.2 <= v < 3.5.5）console.warn 可见性与逐页降级实测
     runWechatIde('close_project_window', ['--project', projectDir], true);
     windowOpened = false;
     await sleep(1500);
 
     updateLibVersion(projectDir, '2.33.0');
-    runWechatIde('open_project_window', ['--project', projectDir, '--window-mode', 'fullMode']);
+    await runWechatIdeAsync('open_project_window', ['--project', projectDir, '--window-mode', 'fullMode']);
     windowOpened = true;
     await waitForPageReady(projectDir, 'pages/index/index', 20_000);
     await sleep(2000);
 
-    const lowSysInfo = runWechatIde('automation_runtime_info', ['--project', projectDir, '--action', 'systemInfo']);
+    const lowSysInfo = await runWechatIdeAsync('automation_runtime_info', [
+      '--project',
+      projectDir,
+      '--action',
+      'systemInfo',
+    ]);
     const lowSdkVersion =
       lowSysInfo?.result?.systemInfo?.result?.SDKVersion ??
       lowSysInfo?.result?.SDKVersion ??
       lowSysInfo?.result?.data?.SDKVersion ??
       '(unknown)';
-    const lowIndexState = evalInMiniProgram(
+    const lowIndexState = await evalInMiniProgram(
       projectDir,
       `function() {
         const app = getApp();
@@ -808,7 +1001,7 @@ async function main() {
     ]);
     await waitForPageReady(projectDir, 'pages/behavior-only/behavior-only');
     await sleep(1500);
-    const lowBehaviorState = evalInMiniProgram(
+    const lowBehaviorState = await evalInMiniProgram(
       projectDir,
       `function() {
         const cur = getCurrentPages().slice(-1)[0];
@@ -822,6 +1015,7 @@ async function main() {
     console.log('[devtools] 真实低基础库下 Behavior 降级页:', JSON.stringify(lowBehaviorState));
     assert.equal(typeof lowBehaviorState.time, 'number', '低基础库下逐页 Behavior 必须正常写入 time');
     assert.equal(lowBehaviorState.lifecycleLog.includes('onShow'), true, '低基础库下页面自有 onShow 必须触发');
+    captureSimulator(projectDir, evidenceDir, 'wx-low.jpg');
 
     console.log('\n=== 微信开发者工具实测汇总 ===');
     console.log(`- 开发者工具版本: ${devToolsVersion}`);
@@ -846,7 +1040,7 @@ async function main() {
       rmSync(workRoot, { recursive: true, force: true });
     }
   }
-  console.log('[PASS] 微信开发者工具真包构建、多页自动更新、逐页降级共存与 4.6 警告可见性实测全部通过');
+  console.log('[PASS] 微信开发者工具真包字节校验、四配置真实请求、页面推进、逐页降级与警告实测全部通过');
 }
 
 main().catch((error) => {

@@ -1,4 +1,4 @@
-import type { DisposableServerTimeClock, ServerTimeClock } from '../core/index.js';
+import type { DisposableServerTimeClock, ServerTimeClock, ServerTimeSyncOptions } from '../core/index.js';
 
 export interface AxiosResponseInterceptorManagerLike {
   use(fulfilled: <R>(response: R) => R): number;
@@ -12,7 +12,7 @@ export interface AxiosLike {
 }
 
 export interface WebServerTimeClock extends ServerTimeClock {
-  syncByAxios(client: AxiosLike): () => void;
+  syncByAxios(client: AxiosLike, options?: ServerTimeSyncOptions): () => void;
 }
 
 export interface DisposableWebServerTimeClock extends WebServerTimeClock, DisposableServerTimeClock {}

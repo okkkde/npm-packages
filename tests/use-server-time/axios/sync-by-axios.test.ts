@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWebClockBundle, createWebServerTime } from '../../../packages/use-server-time/src/axios/index.js';
 import type { AxiosLike } from '../../../packages/use-server-time/src/axios/index.js';
 import { getCoreClockInternal } from '../../../packages/use-server-time/src/core/index.js';
-import type { ReferenceClock } from '../../../packages/use-server-time/src/core/index.js';
+import type { ReferenceClock, ServerTimeSyncOptions } from '../../../packages/use-server-time/src/core/index.js';
 
 function createFixedClock(wallMs: number): ReferenceClock {
   return {
@@ -96,6 +96,536 @@ describe('Axios 响应拦截器自动校时 syncByAxios（2.3）', () => {
     );
     await client.get('/after-unbind');
     expect(publicClock.now()).toBe(Date.parse('2026-10-14T00:02:00.000Z'));
+  });
+
+  it.each([
+    { name: '无配置', header: false, body: false, offset: 0, calls: 0 },
+    { name: '只配毫秒头', header: true, body: false, offset: 123, calls: 0 },
+    { name: '只配正文', header: false, body: true, offset: 456, calls: 1 },
+    { name: '同时配置', header: true, body: true, offset: 123, calls: 0 },
+  ])('B1 $name 在真实 Axios 和仅有响应拦截器的宿主上采用同一优先级', async (scenario) => {
+    const transformed = { rows: [{ ms: baseMs + 456 }] };
+    const pick = vi.fn((_data: unknown) => transformed.rows.at(0)?.ms);
+    const options =
+      scenario.header || scenario.body
+        ? {
+            timestampHeader: scenario.header ? 'X-Server-MS' : undefined,
+            getTimestampFromBody: scenario.body ? pick : undefined,
+          }
+        : undefined;
+    const headers = { 'x-server-ms': String(baseMs + 123), Date: new Date(baseMs).toUTCString() };
+    const real = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const host = createInterceptorHost();
+    const substitute = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const transform = vi.fn((_raw: unknown) => transformed);
+    let suppliedResponse: AxiosResponse | undefined;
+    const failure = new Error('adapter rejection');
+    const adapter = vi.fn<AxiosAdapter>(async (config) => {
+      if (config.url === '/failure') throw failure;
+      suppliedResponse = createResponse(config, headers, 'raw response');
+      return suppliedResponse;
+    });
+    const client = axios.create({ adapter, transformResponse: [transform] });
+    const requestUse = vi.spyOn(client.interceptors.request, 'use');
+    const responseUse = vi.spyOn(client.interceptors.response, 'use');
+    const stopReal = real.publicClock.syncByAxios(client, options);
+    const stopSubstitute = substitute.publicClock.syncByAxios(host.client, options);
+    expect(requestUse).not.toHaveBeenCalled();
+    expect(responseUse.mock.calls[0]).toHaveLength(1);
+    expect(adapter).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    let beforeUnwrap: unknown;
+    const unwrap = (response: AxiosResponse<unknown>) => {
+      beforeUnwrap = response;
+      return response.data;
+    };
+    // Axios 的声明将每个拦截器的输出写成 AxiosResponse，运行时允许业务拆包。
+    Reflect.apply(client.interceptors.response.use, client.interceptors.response, [unwrap]);
+    expect(await client.get<unknown>('/sample')).toBe(transformed);
+    expect(beforeUnwrap).toBe(suppliedResponse);
+    expect(transform).toHaveBeenCalledExactlyOnceWith('raw response', expect.anything(), 200);
+    if (scenario.calls === 1) {
+      expect(pick.mock.calls[0]).toEqual([transformed]);
+      expect(pick.mock.calls[0]?.[0]).toBe(transformed);
+    }
+    await expect(client.get('/failure')).rejects.toBe(failure);
+    expect(adapter).toHaveBeenCalledTimes(2);
+    expect(pick).toHaveBeenCalledTimes(scenario.calls);
+    expect(real.publicClock.now()).toBe(baseMs + scenario.offset);
+    expect(real.internal.getCalibrationSeq()).toBe(1);
+
+    const readBody = vi.fn(() => transformed);
+    const response = {
+      headers,
+      get data() {
+        return readBody();
+      },
+    };
+    expect(host.latest()(response)).toBe(response);
+    expect(readBody).toHaveBeenCalledTimes(scenario.calls);
+    expect(pick).toHaveBeenCalledTimes(2 * scenario.calls);
+    if (scenario.calls === 1) expect(pick.mock.calls[1]?.[0]).toBe(transformed);
+    expect(substitute.publicClock.now()).toBe(baseMs + scenario.offset);
+    expect(substitute.internal.getCalibrationSeq()).toBe(1);
+    stopReal();
+    stopSubstitute();
+    expect(host.manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('缺头时选择器只读一次原始顶层数组，已知 Age 和头读取异常均不读正文', () => {
+    const { client, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const body = [baseMs + 7];
+    const pick = vi.fn((_data: unknown) => body[0]);
+    const stop = clock.syncByAxios(client, { getTimestampFromBody: pick });
+    const readBody = vi.fn(() => body);
+    const cached = {
+      headers: { aGe: '0' },
+      get data() {
+        return readBody();
+      },
+    };
+    const unreadable = {
+      get headers(): never {
+        throw new Error('cannot read headers');
+      },
+      get data() {
+        return readBody();
+      },
+    };
+    expect(latest()(cached)).toBe(cached);
+    expect(latest()(unreadable)).toBe(unreadable);
+    expect(readBody).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    expect(internal.getCalibrationSeq()).toBe(0);
+    const withoutHeaders = {
+      get data() {
+        return readBody();
+      },
+    };
+    expect(latest()(withoutHeaders)).toBe(withoutHeaders);
+    expect(readBody).toHaveBeenCalledTimes(1);
+    expect(pick.mock.calls).toEqual([[body]]);
+    expect(pick.mock.calls[0]?.[0]).toBe(body);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(clock.now()).toBe(baseMs + 7);
+    stop();
+  });
+
+  it('无参数、undefined 和空配置共享同一响应管理器并各自释放', () => {
+    const { client, manager, callbacks, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const first = clock.syncByAxios(client);
+    const second = clock.syncByAxios({ interceptors: { response: manager } }, undefined);
+    const third = clock.syncByAxios(client, {});
+    expect(callbacks).toHaveLength(1);
+    first();
+    first();
+    second();
+    expect(manager.eject).not.toHaveBeenCalled();
+    const response = { headers: { Date: new Date(baseMs).toUTCString() } };
+    expect(latest()(response)).toBe(response);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    third();
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
+  it('已安装配置按规范头名和函数引用共享，拒绝冲突且保留快照和计数', () => {
+    const { client, manager, callbacks, latest } = createInterceptorHost();
+    const { publicClock: clock } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const pick = vi.fn((_data: unknown) => baseMs + 100);
+    const options = { timestampHeader: 'X-Server-Ms', getTimestampFromBody: pick };
+    const first = clock.syncByAxios(client, options);
+    options.timestampHeader = 'X-Changed';
+    options.getTimestampFromBody = vi.fn((_data: unknown) => baseMs + 200);
+    const second = clock.syncByAxios(client, { timestampHeader: 'x-server-mS', getTimestampFromBody: pick });
+    expect(() => clock.syncByAxios(client)).toThrow(TypeError);
+    expect(() => clock.syncByAxios(client, options)).toThrow(TypeError);
+    expect(() => clock.syncByAxios(client, { timestampHeader: 'x-changed', getTimestampFromBody: pick })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      clock.syncByAxios(client, { timestampHeader: 'x-server-ms', getTimestampFromBody: () => baseMs + 100 }),
+    ).toThrow(TypeError);
+    expect(callbacks).toHaveLength(1);
+    first();
+    expect(manager.eject).not.toHaveBeenCalled();
+    const response = { headers: { 'x-server-ms': baseMs + 3, 'x-changed': baseMs + 99 } };
+    expect(latest()(response)).toBe(response);
+    expect(clock.now()).toBe(baseMs + 3);
+    expect(pick).not.toHaveBeenCalled();
+    expect(options.getTimestampFromBody).not.toHaveBeenCalled();
+    second();
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+    const third = clock.syncByAxios(client, options);
+    expect(callbacks).toHaveLength(2);
+    third();
+    expect(manager.eject).toHaveBeenLastCalledWith(1);
+  });
+
+  it('非法配置在接触 Axios 宿主之前抛 TypeError', () => {
+    const { client, callbacks } = createInterceptorHost();
+    const { publicClock: clock } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const readInterceptors = vi.fn(() => client.interceptors);
+    const guardedClient = {
+      get interceptors() {
+        return readInterceptors();
+      },
+    };
+    const unreadable: ServerTimeSyncOptions = {
+      get timestampHeader(): never {
+        throw new Error('cannot read options');
+      },
+    };
+    expect(() => clock.syncByAxios(guardedClient, { timestampHeader: 'Date' })).toThrow(TypeError);
+    expect(() => clock.syncByAxios(guardedClient, unreadable)).toThrow(TypeError);
+    expect(readInterceptors).not.toHaveBeenCalled();
+    expect(callbacks).toHaveLength(0);
+  });
+
+  it('安装中同配置复绑并独立计数，冲突不注册，未激活派发不占同对象名额', () => {
+    const { client, manager, callbacks, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const readHeaders = vi.fn(() => ({ 'X-Server-Ms': baseMs + 5 }));
+    const response = {
+      get headers() {
+        return readHeaders();
+      },
+    };
+    const handles: Array<() => void> = [];
+    manager.use = (fulfilled) => {
+      callbacks.push(fulfilled);
+      if (callbacks.length === 1) {
+        handles.push(clock.syncByAxios(client, { timestampHeader: 'x-server-ms' }));
+        expect(() => clock.syncByAxios(client, { timestampHeader: 'other-header' })).toThrow(TypeError);
+        expect(() => clock.syncByAxios(client)).toThrow(TypeError);
+        expect(fulfilled(response)).toBe(response);
+        expect(readHeaders).not.toHaveBeenCalled();
+      }
+      return 0;
+    };
+    const first = clock.syncByAxios(client, { timestampHeader: 'X-Server-Ms' });
+    expect(callbacks).toHaveLength(1);
+    expect(handles).toHaveLength(1);
+    expect(internal.getCalibrationSeq()).toBe(0);
+    first();
+    expect(manager.eject).not.toHaveBeenCalled();
+    expect(latest()(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(clock.now()).toBe(baseMs + 5);
+    handles.forEach((stop) => stop());
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
+  it('复绑枚举中宿主换代后，外层配置只与新登记比较', () => {
+    const { client, manager, callbacks, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const firstOptions = { timestampHeader: 'X-First' };
+    const nextOptions = { timestampHeader: 'X-Next' };
+    const first = clock.syncByAxios(client, firstOptions);
+    const old = latest();
+    const nested: Array<() => void> = [];
+    let shouldReplace = true;
+    Object.assign(manager, {
+      forEach(visit: (handler: unknown) => void) {
+        if (shouldReplace) {
+          shouldReplace = false;
+          first();
+          nested.push(clock.syncByAxios(client, nextOptions));
+          visit(old);
+          return;
+        }
+        visit(latest());
+      },
+    });
+    expect(() => clock.syncByAxios(client, firstOptions)).toThrow(TypeError);
+    expect(callbacks).toHaveLength(2);
+    expect(nested).toHaveLength(1);
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+    const response = { headers: { 'X-First': baseMs + 11, 'X-Next': baseMs + 22 } };
+    expect(old(response)).toBe(response);
+    expect(internal.getCalibrationSeq()).toBe(0);
+    expect(latest()(response)).toBe(response);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(clock.now()).toBe(baseMs + 22);
+    nested.forEach((release) => release());
+    expect(manager.eject.mock.calls).toEqual([[0], [1]]);
+  });
+
+  it.each(['宿主枚举', '读取响应头', '选择器'])('B3 同一响应从%s递归派发，跨代仍可采纳', (stage) => {
+    const { client, manager, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const reenter = vi.fn(() => {
+      expect(latest()(response)).toBe(response);
+    });
+    function reenterAt(currentStage: string) {
+      if (stage === currentStage && reenter.mock.calls.length === 0) reenter();
+    }
+    const readHeaders = vi.fn(() => {
+      reenterAt('读取响应头');
+      return { Date: new Date(baseMs + 1000).toUTCString() };
+    });
+    const body = { time: baseMs + 900 };
+    const response = {
+      get headers() {
+        return readHeaders();
+      },
+      data: body,
+    };
+    const pick = vi.fn((_data: unknown) => {
+      reenterAt('选择器');
+      return undefined;
+    });
+    Object.assign(manager, {
+      forEach(visit: (handler: unknown) => void) {
+        reenterAt('宿主枚举');
+        visit(latest());
+      },
+    });
+    const options = { getTimestampFromBody: pick };
+    const first = clock.syncByAxios(client, options);
+    const old = latest();
+    expect(old(response)).toBe(response);
+    expect(old(response)).toBe(response);
+    expect(reenter).toHaveBeenCalledTimes(1);
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(body);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    first();
+    const second = clock.syncByAxios(client, options);
+    expect(old(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(latest()(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(2);
+    expect(pick).toHaveBeenCalledTimes(2);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(clock.now()).toBe(baseMs + 1000);
+    second();
+    expect(manager.eject.mock.calls).toEqual([[0], [1]]);
+  });
+
+  it('B3 部分解绑保留同代去重，保留已用句柄时新代仍可处理同一响应', () => {
+    const { client, manager, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const readHeaders = vi.fn(() => ({ Date: new Date(baseMs + 1000).toUTCString() }));
+    const response = {
+      get headers() {
+        return readHeaders();
+      },
+    };
+    const first = clock.syncByAxios(client);
+    const last = clock.syncByAxios(client);
+    const old = latest();
+    expect(old(response)).toBe(response);
+    expect(internal.getCalibrationSeq()).toBe(1);
+
+    first();
+    first();
+    expect(old(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(manager.eject).not.toHaveBeenCalled();
+
+    last();
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+    const releaseNew = clock.syncByAxios(client);
+    last();
+    expect(old(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(latest()(response)).toBe(response);
+    expect(readHeaders).toHaveBeenCalledTimes(2);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    releaseNew();
+    expect(manager.eject.mock.calls).toEqual([[0], [1]]);
+  });
+
+  it('B3 毫秒候选被保护拒绝后同代响应不能重放，期满新响应可以校时', () => {
+    const { client, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: { wallNow: Date.now } });
+    const readDate = vi.fn(() => new Date(baseMs + 8000).toUTCString());
+    const pick = vi.fn((_data: unknown) => baseMs + 10);
+    const obsolete = {
+      headers: {
+        get Date() {
+          return readDate();
+        },
+      },
+      data: { value: baseMs + 10 },
+    };
+    const release = clock.syncByAxios(client, { getTimestampFromBody: pick });
+    expect(clock.syncByTimestamp(baseMs)).toBe(true);
+    const snapshot = clock.getSnapshot();
+    vi.setSystemTime(baseMs + 8020);
+    expect(latest()(obsolete)).toBe(obsolete);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(obsolete.data);
+    expect(readDate).not.toHaveBeenCalled();
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(clock.now()).toBe(baseMs + 8020);
+    expect(clock.getSnapshot()).toBe(snapshot);
+    vi.setSystemTime(baseMs + 30_000);
+    expect(latest()(obsolete)).toBe(obsolete);
+    expect(pick).toHaveBeenCalledTimes(1);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    const fresh = { ...obsolete, data: { value: baseMs + 10 } };
+    expect(latest()(fresh)).toBe(fresh);
+    expect(pick).toHaveBeenCalledTimes(2);
+    expect(readDate).not.toHaveBeenCalled();
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(clock.now()).toBe(baseMs + 10);
+    expect(vi.getTimerCount()).toBe(0);
+    release();
+  });
+
+  it('选择器中末退并换配置重绑，同对象可由新回调采纳且旧候选不得提交', () => {
+    const { client, manager, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: createFixedClock(baseMs) });
+    const response = { headers: { 'X-New-Ms': baseMs + 222 }, data: { ms: baseMs + 111 } };
+    const releases: Array<() => void> = [];
+    const pick = vi.fn((_data: unknown) => {
+      first();
+      releases.push(clock.syncByAxios(client, { timestampHeader: 'x-new-ms' }));
+      expect(latest()(response)).toBe(response);
+      return baseMs + 111;
+    });
+    const first = clock.syncByAxios(client, { getTimestampFromBody: pick });
+    const old = latest();
+    expect(old(response)).toBe(response);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(response.data);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(clock.now()).toBe(baseMs + 222);
+    expect(manager.eject).toHaveBeenCalledExactlyOnceWith(0);
+    expect(old(response)).toBe(response);
+    expect(pick).toHaveBeenCalledTimes(1);
+    expect(releases).toHaveLength(1);
+    releases.forEach((release) => release());
+    expect(manager.eject.mock.calls).toEqual([[0], [1]]);
+  });
+
+  it.each([999, 1000])('A10 Axios 在宿主枚举前取观察点，本地滞留 %i 毫秒', (delay) => {
+    let elapsed = 0;
+    const { client, manager, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({
+      referenceClock: {
+        wallNow: () => baseMs + elapsed,
+        readMonotonic: () => ({ origin: baseMs, now: elapsed }),
+      },
+    });
+    Object.assign(manager, {
+      forEach(visit: (handler: unknown) => void) {
+        elapsed = delay;
+        visit(latest());
+      },
+    });
+    const release = clock.syncByAxios(client, { timestampHeader: 'X-Server-Ms' });
+    const response = {
+      headers: { 'X-Server-Ms': baseMs + 20 },
+      config: { url: 'https://api.example.test/sync', requestStart: baseMs - 8000 },
+    };
+    expect(latest()(response)).toBe(response);
+    const accepted = delay === 999;
+    expect(internal.getCalibrationSeq()).toBe(accepted ? 1 : 0);
+    expect(clock.now()).toBe(baseMs + delay + (accepted ? 20 : 0));
+    release();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    {
+      name: '最终地址优先且规范化默认端口',
+      first: {
+        request: { responseURL: 'https://API.example.test:443/a' },
+        config: { url: 'https://initial.example.test/a' },
+      },
+      second: { request: { res: { responseUrl: 'https://api.example.test/b' } } },
+      estimate: 1010.5,
+    },
+    {
+      name: '同一初始地址跳到不同最终端口',
+      first: {
+        request: { responseURL: 'https://api.example.test/a' },
+        config: { url: 'https://initial.example.test/a' },
+      },
+      second: {
+        request: { responseURL: 'https://api.example.test:8443/a' },
+        config: { url: 'https://initial.example.test/a' },
+      },
+      estimate: 1000,
+    },
+    {
+      name: '相对路径由绝对基址确定来源',
+      first: { config: { baseURL: 'https://api.example.test/base', url: '/a' } },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1010.5,
+    },
+    {
+      name: '缺省允许跨源绝对地址覆盖基址',
+      first: { config: { baseURL: 'https://other.example.test/base', url: 'https://api.example.test/a' } },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1010.5,
+    },
+    {
+      name: '禁止绝对地址覆盖时由基址确定来源',
+      first: {
+        config: {
+          baseURL: 'https://api.example.test/base',
+          url: 'https://other.example.test/a',
+          allowAbsoluteUrls: false,
+        },
+      },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1010.5,
+    },
+    {
+      name: '无法确定来源的相对路径',
+      first: { config: { url: '/a' } },
+      second: { config: { url: '/b' } },
+      estimate: 1000,
+    },
+    {
+      name: '缺省允许的协议相对地址无确定来源',
+      first: { config: { baseURL: 'https://api.example.test/base', url: '//api.example.test/a' } },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1000,
+    },
+    {
+      name: '最终地址含凭据而配置来源相同',
+      first: {
+        request: { responseURL: 'https://user:pass@api.example.test/a' },
+        config: { url: 'https://api.example.test/a' },
+      },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1000,
+    },
+    {
+      name: '最终地址证据相互冲突',
+      first: {
+        request: { responseURL: 'https://api.example.test/a', res: { responseUrl: 'https://other.example.test/a' } },
+        config: { url: 'https://api.example.test/a' },
+      },
+      second: { config: { url: 'https://api.example.test/b' } },
+      estimate: 1000,
+    },
+  ])('A3/A14 $name 的日期采样结果', ({ first, second, estimate }) => {
+    const { client, latest } = createInterceptorHost();
+    const { publicClock: clock, internal } = createWebClockBundle({ referenceClock: { wallNow: Date.now } });
+    const release = clock.syncByAxios(client);
+    vi.setSystemTime(baseMs + 899);
+    const initial = { ...first, headers: { Date: new Date(baseMs).toUTCString() } };
+    expect(latest()(initial)).toBe(initial);
+    expect(clock.getSnapshot()).toEqual({ time: baseMs, isRelativeAccurate: true });
+    vi.setSystemTime(baseMs + 920);
+    const next = { ...second, headers: { Date: new Date(baseMs + 1000).toUTCString() } };
+    expect(latest()(next)).toBe(next);
+    expect(internal.getOffset()).toBe(estimate - 920);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(clock.getSnapshot()).toEqual({ time: baseMs + estimate, isRelativeAccurate: true });
+    expect(clock.now()).toBe(baseMs + estimate);
+    expect(vi.getTimerCount()).toBe(0);
+    release();
   });
 
   it('重复绑定共享一份回调，不同实例与不同时钟相互独立，独立实例 dispose() 自动解绑', async () => {
@@ -553,8 +1083,11 @@ describe('Axios 响应拦截器自动校时 syncByAxios（2.3）', () => {
           headers: {
             get(name: string) {
               if (name === 'date') return date;
-              release();
-              return '256';
+              if (name === 'content-length') {
+                release();
+                return '256';
+              }
+              return undefined;
             },
           },
         };
@@ -590,15 +1123,26 @@ describe('Axios 响应拦截器自动校时 syncByAxios（2.3）', () => {
     expect(clock.getSnapshot().time).toBe(baseMs + 6000);
     expect(notify).toHaveBeenCalledTimes(2);
     expect(handles).toHaveLength(rebind ? 1 : 0);
-    if (rebind) {
-      release();
-      const next = { headers: { Date: date } };
-      expect(latest()(next)).toBe(next);
-      expect(clock.now()).toBe(baseMs + 720_000);
-      expect(persist).toHaveBeenCalledTimes(1);
-      handles.forEach((handle) => handle());
-      expect(manager.eject).toHaveBeenLastCalledWith(1);
-    }
+    if (!rebind) handles.push(clock.syncByAxios(client));
+    release();
+    const protectedSnapshot = clock.getSnapshot();
+    const protectedResponse = { headers: { Date: date } };
+    expect(latest()(protectedResponse)).toBe(protectedResponse);
+    expect(clock.getSnapshot()).toBe(protectedSnapshot);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(persist).not.toHaveBeenCalled();
+
+    vi.setSystemTime(baseMs + 30_000);
+    const expired = { headers: { Date: date } };
+    expect(old(expired)).toBe(expired);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(latest()(expired)).toBe(expired);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(clock.now()).toBe(baseMs + 720_000);
+    expect(persist).toHaveBeenCalledTimes(1);
+    handles.forEach((handle) => handle());
+    expect(manager.eject).toHaveBeenLastCalledWith(1);
     stopPersist();
     stop();
     expect(vi.getTimerCount()).toBe(0);

@@ -10,12 +10,16 @@ export {
   MAX_TIMESTAMP_MS,
 } from './guards.js';
 export { extractDateHeader, parseHttpDate } from './http-date.js';
+export { normalizeHttpOrigin } from './source.js';
 export type {
+  AutoSampleBinding,
+  AutoSampleCandidate,
+  AutoSampleCommitOptions,
+  AutoSampleObservation,
+  AutoSampleRequest,
   CoreClockInternal,
   CoreClockOptions,
   DisposableServerTimeClock,
-  InternalHeadersSampleOptions,
-  InternalSampleInput,
   LiveCalibrationEvent,
   MonotonicReading,
   ParsedDateHeaderResult,
@@ -23,5 +27,6 @@ export type {
   ServerTimeClock,
   ServerTimeListener,
   ServerTimeSnapshot,
+  ServerTimeSyncOptions,
   TimerController,
 } from './types.js';

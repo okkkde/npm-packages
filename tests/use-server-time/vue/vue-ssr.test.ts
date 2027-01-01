@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createSSRApp, defineComponent, h } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import { getCoreClockInternal } from '../../../packages/use-server-time/src/core/index.js';
-import { serverTime, syncByAxiosResponse, useServerTime } from '../../../packages/use-server-time/src/vue.js';
+import { serverTime, useServerTime } from '../../../packages/use-server-time/src/vue.js';
 
 describe('Vue 3 无浏览器环境真实 SSR 隔离验证（task 3.3）', () => {
   it('连续两次 renderToString 零共享状态、零定时器、零请求与零残留资源', async () => {
@@ -17,10 +17,11 @@ describe('Vue 3 无浏览器环境真实 SSR 隔离验证（task 3.3）', () => 
     const observedRefs: Array<{ timeRef: unknown; accurateRef: unknown }> = [];
     const SsrClock = defineComponent({
       setup() {
-        const { time, isRelativeAccurate, syncByAxiosResponse: localSync, stop } = useServerTime();
+        const state = useServerTime();
+        const { time, isRelativeAccurate, stop } = state;
+        expect(Object.keys(state).sort()).toEqual(['isRelativeAccurate', 'stop', 'time']);
         observedRefs.push({ timeRef: time, accurateRef: isRelativeAccurate });
-        // 故意尝试在第一次渲染修改返回引用及调用兼容方法，验证不污染第二次渲染与默认实例
-        localSync({ headers: { date: new Date('2026-10-14T00:01:00.000Z').toUTCString() } });
+        // 改动本次渲染的占位引用，验证下一次渲染和默认时钟独立。
         const rendered = `${time.value}:${String(isRelativeAccurate.value)}`;
         time.value = 123456;
         isRelativeAccurate.value = true;
@@ -47,7 +48,6 @@ describe('Vue 3 无浏览器环境真实 SSR 隔离验证（task 3.3）', () => 
 
       expect(readTime).not.toHaveBeenCalled();
       expect(readSnapshot).not.toHaveBeenCalled();
-      expect(typeof syncByAxiosResponse).toBe('function');
     } finally {
       readTime.mockRestore();
       readSnapshot.mockRestore();

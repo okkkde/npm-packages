@@ -533,8 +533,8 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     release();
   });
 
-  it('首启前已有实时校准跳过初始 HEAD 但不跳过可见性恢复；缓存不跳过初始 HEAD 且不覆盖实时样本', async () => {
-    // A. 首启前已有实时校准：不覆盖缓存，跳过初始 HEAD，但恢复可见仍发 HEAD（且接受 404 的 Date）
+  it('首启已有实时校准免初始 HEAD，恢复期满采纳同源 404；缓存不免初始 HEAD 或覆盖实时样本', async () => {
+    // A. 首启前已有实时校准：不覆盖缓存，跳过初始 HEAD，但恢复可见仍发 HEAD。
     {
       const harness = createFakeBrowserHarness(BASE_TIME);
       harness.sessionMap.set(SESSION_OFFSET_KEY, '999999');
@@ -554,14 +554,24 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
       expect(publicClock.now()).toBe(BASE_TIME + 3000);
       expect(publicClock.getSnapshot().isRelativeAccurate).toBe(true);
 
-      // 文档隐藏再恢复可见：触发同源 HEAD，接受 404 的有效 Date
+      const initial = publicClock.getSnapshot();
       harness.setVisibility('hidden');
       harness.setVisibility('visible');
       await flushMicrotasks();
 
       expect(harness.fetchCalls).toHaveLength(1);
+      expect(publicClock.getSnapshot()).toBe(initial);
+      expect(harness.sessionSetCalls).toEqual([]);
+      expect(harness.sessionMap.get(SESSION_OFFSET_KEY)).toBe('999999');
+
+      harness.advancePerf(30_000);
+      harness.setVisibility('hidden');
+      harness.setVisibility('visible');
+      await flushMicrotasks();
+      expect(harness.fetchCalls.map(({ init }) => init?.method)).toEqual(['HEAD', 'HEAD']);
       expect(publicClock.now()).toBe(BASE_TIME + 12_000);
       expect(publicClock.getSnapshot().isRelativeAccurate).toBe(true);
+      expect(harness.sessionSetCalls).toEqual([{ key: SESSION_OFFSET_KEY, value: '-18000' }]);
       release();
     }
 
@@ -800,8 +810,17 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     expect(harness.documentListeners.size).toBe(1);
     pending[0]?.resolve({ headers: { date: new Date(BASE_TIME + 9000).toUTCString() } });
     await flushMicrotasks();
+    expect(publicClock.now()).toBe(BASE_TIME + 5000);
+    expect(harness.sessionSetCalls).toEqual([]);
+    harness.advancePerf(30_000);
+    harness.setVisibility('hidden');
+    harness.setVisibility('visible');
+    expect(pending).toHaveLength(2);
+    expect(pending[1]?.init?.signal?.aborted).toBe(false);
+    pending[1]?.resolve({ headers: { date: new Date(BASE_TIME + 9000).toUTCString() } });
+    await flushMicrotasks();
     expect(publicClock.now()).toBe(BASE_TIME + 9000);
-    expect(harness.sessionSetCalls).toEqual([{ key: SESSION_OFFSET_KEY, value: '9000' }]);
+    expect(harness.sessionSetCalls).toEqual([{ key: SESSION_OFFSET_KEY, value: '-21000' }]);
     third();
     expect(harness.documentListeners.size).toBe(0);
   });
@@ -881,7 +900,10 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     expect(harness.swListeners.size).toBe(0);
   });
 
-  it('S12：准备 HEAD 期间恢复且主动校准，只发一次并以实际发出时点判序', async () => {
+  it.each([
+    { mode: '显式毫秒保护', protectedSample: true },
+    { mode: '同档日期', protectedSample: false },
+  ])('S12：准备 HEAD 期间恢复且主动校准（$mode），以实际发出时点判序且只发一次', async ({ protectedSample }) => {
     const harness = createFakeBrowserHarness(BASE_TIME);
     const pending = harness.createDeferredFetch();
     const { publicClock } = createWebClockBundle();
@@ -890,7 +912,10 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
       .mockImplementationOnce(() => {
         harness.setVisibility('hidden');
         harness.setVisibility('visible');
-        publicClock.syncByTimestamp(BASE_TIME + 5000);
+        const calibrated = protectedSample
+          ? publicClock.syncByTimestamp(BASE_TIME + 5000)
+          : publicClock.syncByHeaders({ date: new Date(BASE_TIME + 5000).toUTCString() });
+        expect(calibrated).toBe(true);
         return new AbortController();
       });
     const platform = createBrowserPlatformController(publicClock, {
@@ -900,12 +925,15 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     const release = platform.acquire();
     await flushMicrotasks();
     expect(publicClock.now()).toBe(BASE_TIME + 5000);
+    const prior = publicClock.getSnapshot();
     expect(createController).toHaveBeenCalledTimes(1);
     expect(pending).toHaveLength(1);
     pending[0]?.resolve({ headers: { date: new Date(BASE_TIME + 9000).toUTCString() } });
     await flushMicrotasks();
-    expect(publicClock.now()).toBe(BASE_TIME + 9000);
-    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['5000', '9000']);
+    expect(publicClock.now()).toBe(BASE_TIME + (protectedSample ? 5000 : 9000));
+    if (protectedSample) expect(publicClock.getSnapshot()).toBe(prior);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(protectedSample ? ['5000'] : ['5000', '9000']);
+    expect(pending).toHaveLength(1);
     release();
   });
 
@@ -1348,8 +1376,8 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     expect(harness.sessionSetCalls).toHaveLength(0);
   });
 
-  it('在途自动请求期间出现新主动样本：无更晚时序证明时保留主动样本，可确证更新时采纳自动样本', async () => {
-    // A. 无 Resource Timing 证据：保留主动样本
+  it('在途 HEAD 遇到显式校准：无时序证据不覆盖，时序更新也须经过保护', async () => {
+    // A. 无 Resource Timing 证据：保留主动样本。
     {
       const harness = createFakeBrowserHarness(BASE_TIME);
       const pending = harness.createDeferredFetch();
@@ -1376,7 +1404,7 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
       release();
     }
 
-    // B. 有确证更新的 Resource Timing（responseStart 晚于主动样本参考时刻）：采纳自动样本
+    // B. 即使 responseStart 晚于主动校准，显式毫秒仍受保护。
     {
       const harness = createFakeBrowserHarness(BASE_TIME);
       const pending = harness.createDeferredFetch();
@@ -1390,6 +1418,7 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
       // 主动样本在 perf=100 采纳
       harness.advancePerf(100);
       expect(publicClock.syncByTimestamp(BASE_TIME + 50_000)).toBe(true);
+      const manual = publicClock.getSnapshot();
 
       // 自动请求的 responseStart=150（晚于 100），在 perf=250 到达
       const fullUrl = new URL(pending[0]?.input ?? '', 'https://app.example.com/index.html').href;
@@ -1409,19 +1438,26 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
       });
       await flushMicrotasks();
 
-      // 自动样本被采纳：sampleRef = BASE_TIME + 150, offset = 80_000 - 150 = 79_850; 当前 perf=250 => BASE_TIME + 80_100
-      expect(publicClock.now()).toBe(BASE_TIME + 80_100);
+      expect(publicClock.now()).toBe(BASE_TIME + 50_150);
+      expect(publicClock.getSnapshot()).toBe(manual);
+      expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['49900']);
       release();
     }
   });
 
-  it.each([
-    { mode: '重定向无记录', entry: 'none', response: 'other', accept: false },
-    { mode: '重定向目标另有请求', entry: 'other', response: 'other', accept: false },
-    { mode: '重定向仅有原地址记录', entry: 'original', response: 'other', accept: false },
-    { mode: '缺失响应地址', entry: 'original', response: 'missing', accept: false },
-    { mode: '原地址匹配且计时确实更新', entry: 'original', response: 'original', accept: true },
-  ])('D6：$mode，核对主动样本、缓存和节拍', async ({ entry, response, accept }) => {
+  it.each(
+    [
+      { mode: '重定向无记录', entry: 'none', response: 'other', hasEvidence: false },
+      { mode: '重定向目标另有请求', entry: 'other', response: 'other', hasEvidence: false },
+      { mode: '重定向仅有原地址记录', entry: 'original', response: 'other', hasEvidence: false },
+      { mode: '缺失响应地址', entry: 'original', response: 'missing', hasEvidence: false },
+      { mode: '重定向回原地址', entry: 'original', response: 'redirected', hasEvidence: false },
+      { mode: '原地址匹配且计时确实更新', entry: 'original', response: 'original', hasEvidence: true },
+    ].flatMap((scenario) => [
+      { ...scenario, protectedSample: true, quality: '显式毫秒', accept: false },
+      { ...scenario, protectedSample: false, quality: '同档日期', accept: scenario.hasEvidence },
+    ]),
+  )('D6：$mode（$quality），核对主动样本、缓存和节拍', async ({ entry, response, protectedSample, accept }) => {
     const harness = createFakeBrowserHarness(BASE_TIME);
     const pending = harness.createDeferredFetch();
     const { publicClock } = createWebClockBundle();
@@ -1443,7 +1479,11 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     const other = 'https://app.example.com/common.ico';
     expect(original).not.toBe(other);
     advance(90);
-    expect(publicClock.syncByTimestamp(BASE_TIME + 50_000)).toBe(true);
+    expect(
+      protectedSample
+        ? publicClock.syncByTimestamp(BASE_TIME + 50_000)
+        : publicClock.syncByHeaders({ date: new Date(BASE_TIME + 50_000).toUTCString() }),
+    ).toBe(true);
     const manual = publicClock.getSnapshot();
     expect(harness.sessionMap.get(SESSION_OFFSET_KEY)).toBe('49900');
 
@@ -1460,6 +1500,7 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     }
     request.resolve({
       url: response === 'missing' ? undefined : response === 'other' ? other : original,
+      redirected: response === 'redirected',
       headers: { date: new Date(BASE_TIME + 80_000).toUTCString() },
     });
     await flushMicrotasks();
@@ -1482,6 +1523,129 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     unsubscribe();
     release();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('同源 HEAD 按已知请求起点跨秒收窄，只用首启和恢复两次请求', async () => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const pending = harness.createDeferredFetch();
+    const { publicClock, internal } = createWebClockBundle();
+    const platform = createBrowserPlatformController(publicClock, harness.env);
+    harness.setPerfNow(880);
+    const release = platform.acquire();
+    await flushMicrotasks();
+    const first = pending[0];
+    if (first === undefined) throw new Error('缺少首启 HEAD');
+    harness.setPerfNow(899);
+    first.resolve({ headers: { Date: new Date(BASE_TIME).toUTCString() } });
+    await flushMicrotasks();
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME, isRelativeAccurate: true });
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(harness.sessionMap.get(SESSION_OFFSET_KEY)).toBe('-899');
+
+    harness.setPerfNow(901);
+    harness.setVisibility('hidden');
+    harness.setVisibility('visible');
+    const second = pending[1];
+    if (second === undefined) throw new Error('缺少恢复 HEAD');
+    expect(second.input).not.toBe(first.input);
+    harness.setPerfNow(920);
+    second.resolve({ headers: { Date: new Date(BASE_TIME + 1000).toUTCString() } });
+    await flushMicrotasks();
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 1020, isRelativeAccurate: true });
+    expect(publicClock.now()).toBe(BASE_TIME + 1020);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['-899', '100']);
+    expect(harness.fetchCalls.map(({ init }) => init?.method)).toEqual(['HEAD', 'HEAD']);
+    release();
+    expect(harness.documentListeners.size).toBe(0);
+    expect(harness.swListeners.size).toBe(0);
+  });
+
+  it.each([
+    { mode: '发出至观察 999 毫秒', networkMs: 999, locallyHeldMs: 0, accept: true, cached: false },
+    { mode: '发出至观察 1000 毫秒', networkMs: 1000, locallyHeldMs: 0, accept: false, cached: false },
+    { mode: '观察至提交 999 毫秒', networkMs: 0, locallyHeldMs: 999, accept: true, cached: false },
+    { mode: '观察至提交 1000 毫秒', networkMs: 0, locallyHeldMs: 1000, accept: false, cached: false },
+    { mode: 'Age 为零', networkMs: 10, locallyHeldMs: 0, accept: false, cached: true },
+  ])('首份 HEAD 响应：$mode', async ({ networkMs, locallyHeldMs, accept, cached }) => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const pending = harness.createDeferredFetch();
+    const { publicClock, internal } = createWebClockBundle();
+    const platform = createBrowserPlatformController(publicClock, harness.env);
+    const release = platform.acquire();
+    const initial = publicClock.getSnapshot();
+    await flushMicrotasks();
+    const date = vi.fn(() => {
+      harness.advancePerf(locallyHeldMs);
+      return new Date(BASE_TIME + 10_000).toUTCString();
+    });
+    harness.advancePerf(networkMs);
+    pending[0]?.resolve({
+      headers: {
+        ...(cached ? { Age: '0' } : {}),
+        get Date() {
+          return date();
+        },
+      },
+    });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    expect(date).toHaveBeenCalledTimes(cached ? 0 : 1);
+    expect(internal.getCalibrationSeq()).toBe(accept ? 1 : 0);
+    if (accept) {
+      expect(publicClock.getSnapshot()).toEqual({
+        time: BASE_TIME + 10_000 + locallyHeldMs,
+        isRelativeAccurate: true,
+      });
+      expect(harness.sessionMap.get(SESSION_OFFSET_KEY)).toBe(String(10_000 - networkMs));
+    } else {
+      expect(publicClock.getSnapshot()).toBe(initial);
+      expect(harness.sessionSetCalls).toEqual([]);
+    }
+    release();
+  });
+
+  it.each([
+    { mode: '本次请求的缓存记录', matches: true },
+    { mode: '另一请求的缓存记录', matches: false },
+  ])('HEAD 缓存标记归属：$mode', async ({ matches }) => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const pending = harness.createDeferredFetch();
+    const { publicClock, internal } = createWebClockBundle();
+    const release = createBrowserPlatformController(publicClock, harness.env).acquire();
+    const initial = publicClock.getSnapshot();
+    await flushMicrotasks();
+    const request = pending[0];
+    if (request === undefined) throw new Error('缺少 HEAD');
+    const url = new URL(request.input, 'https://app.example.com/index.html').href;
+    harness.addResourceEntry({
+      name: matches ? url : url + '&other=1',
+      initiatorType: 'fetch',
+      deliveryType: 'cache',
+      startTime: 10,
+      responseStart: 20,
+      responseEnd: 30,
+    });
+    const readHeaders = vi.fn(() => ({ Date: new Date(BASE_TIME + 10_000).toUTCString() }));
+    harness.setPerfNow(40);
+    request.resolve({
+      url,
+      get headers() {
+        return readHeaders();
+      },
+    });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    expect(readHeaders).toHaveBeenCalledTimes(matches ? 0 : 1);
+    expect(internal.getCalibrationSeq()).toBe(matches ? 0 : 1);
+    if (matches) {
+      expect(publicClock.getSnapshot()).toBe(initial);
+      expect(harness.sessionSetCalls).toEqual([]);
+    } else {
+      expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 10_000, isRelativeAccurate: true });
+      expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['9960']);
+    }
+    release();
   });
 
   it('Service Worker 消息桥仅接受当前非空控制器与基准目录路径前缀的合法时间戳，停用普通 window 消息桥', () => {
@@ -1541,6 +1705,102 @@ describe('浏览器适配层：源包 4 场景复现与全生命周期验证（t
     expect(publicClock.now()).toBe(BASE_TIME + 25_000);
     expect(harness.sessionMap.get(SESSION_OFFSET_KEY)).toBe('25000');
 
+    release();
+  });
+
+  it('SW 合法小数毫秒在显式保护内不采纳，截止后出现的新消息可采纳', () => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const controller = {};
+    harness.setSwController(controller);
+    const { publicClock, internal } = createWebClockBundle();
+    const platform = createBrowserPlatformController(publicClock, harness.env);
+    const release = platform.acquire();
+    expect(publicClock.syncByTimestamp(BASE_TIME + 5000)).toBe(true);
+    const explicit = publicClock.getSnapshot();
+    const send = (): void =>
+      harness.dispatchSwMessage({
+        source: controller,
+        data: { type: '/server-time', data: { time: BASE_TIME + 35_000.5 } },
+      });
+    harness.advancePerf(29_999);
+    send();
+    expect(publicClock.getSnapshot()).toBe(explicit);
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['5000']);
+    expect(publicClock.now()).toBe(BASE_TIME + 34_999);
+    harness.advancePerf(1);
+    send();
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 35_000.5, isRelativeAccurate: true });
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['5000', '5000.5']);
+    release();
+    expect(harness.swListeners.size).toBe(0);
+  });
+
+  it('SW 临时毫秒仅由同控制器和消息类型的更大下界更新，固定截止不续期', () => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const controller = {};
+    const other = {};
+    harness.setSwController(controller);
+    const { publicClock, internal } = createWebClockBundle();
+    const platform = createBrowserPlatformController(publicClock, harness.env);
+    const release = platform.acquire();
+    const send = (source: object, type: string, time: number): void =>
+      harness.dispatchSwMessage({ source, data: { type, data: { time: BASE_TIME + time } } });
+    send(controller, '/server-time', 10_000);
+    harness.advancePerf(10);
+    send(controller, '/server-time', 20_010);
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 20_010, isRelativeAccurate: true });
+    const current = publicClock.getSnapshot();
+    harness.setSwController(other);
+    send(other, '/server-time', 30_010);
+    expect(publicClock.getSnapshot()).toBe(current);
+    harness.setSwController(controller);
+    harness.setBaseUri('https://app.example.com/other/index.html');
+    send(controller, '/other/server-time', 40_010);
+    expect(publicClock.getSnapshot()).toBe(current);
+    expect(internal.getCalibrationSeq()).toBe(2);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['10000', '20000']);
+    harness.advancePerf(29_990);
+    send(controller, '/other/server-time', 40_000);
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 40_000, isRelativeAccurate: true });
+    expect(internal.getCalibrationSeq()).toBe(3);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['10000', '20000', '10000']);
+    release();
+  });
+
+  it('SW 读取消息可同步递归并换控制器，旧消息失效且新控制器消息可采纳', () => {
+    const harness = createFakeBrowserHarness(BASE_TIME);
+    const oldController = {};
+    const newController = {};
+    harness.setSwController(oldController);
+    const { publicClock, internal } = createWebClockBundle();
+    const platform = createBrowserPlatformController(publicClock, harness.env);
+    const release = platform.acquire();
+    const initial = publicClock.getSnapshot();
+    const readData = vi.fn(() => {
+      harness.dispatchSwMessage(message);
+      harness.setSwController(newController);
+      return { type: '/server-time', data: { time: BASE_TIME + 30_000 } };
+    });
+    const message = {
+      source: oldController,
+      get data() {
+        return readData();
+      },
+    };
+    harness.dispatchSwMessage(message);
+    expect(readData).toHaveBeenCalledTimes(1);
+    expect(publicClock.getSnapshot()).toBe(initial);
+    expect(internal.getCalibrationSeq()).toBe(0);
+    expect(harness.sessionSetCalls).toEqual([]);
+    harness.dispatchSwMessage({
+      source: newController,
+      data: { type: '/server-time', data: { time: BASE_TIME + 15_000 } },
+    });
+    expect(publicClock.getSnapshot()).toEqual({ time: BASE_TIME + 15_000, isRelativeAccurate: true });
+    expect(internal.getCalibrationSeq()).toBe(1);
+    expect(harness.sessionSetCalls.map(({ value }) => value)).toEqual(['15000']);
     release();
   });
 

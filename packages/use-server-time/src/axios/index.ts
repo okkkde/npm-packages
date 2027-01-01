@@ -1,10 +1,4 @@
-export {
-  createAxiosBinder,
-  createWebClockBundle,
-  createWebServerTime,
-  extractAxiosResponseHeaders,
-  syncClockByAxiosResponse,
-} from './sync-by-axios.js';
+export { createAxiosBinder, createWebClockBundle, createWebServerTime } from './sync-by-axios.js';
 export type {
   AxiosLike,
   AxiosResponseInterceptorManagerLike,

@@ -1,12 +1,11 @@
 import * as vueRuntime from 'vue';
 import { getCurrentInstance, onUnmounted, ref } from 'vue';
 import type { Ref } from 'vue';
-import { defaultBrowserPlatform, isBrowserRuntime, serverTime, syncByAxiosResponse } from '../web/shared.js';
+import { defaultBrowserPlatform, isBrowserRuntime, serverTime } from '../web/shared.js';
 
 export interface UseServerTimeReturn {
   readonly time: Ref<number>;
   readonly isRelativeAccurate: Ref<boolean>;
-  readonly syncByAxiosResponse: (response: unknown) => void;
   readonly stop: () => void;
 }
 
@@ -37,7 +36,6 @@ export function useServerTime(): UseServerTimeReturn {
     return {
       time: staticTime,
       isRelativeAccurate: staticAccurate,
-      syncByAxiosResponse: () => {},
       stop: () => {},
     };
   }
@@ -108,7 +106,6 @@ export function useServerTime(): UseServerTimeReturn {
       activateIfNeeded();
       return accurateRef;
     },
-    syncByAxiosResponse,
     stop,
   };
 }

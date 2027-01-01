@@ -20,9 +20,10 @@ async function verifySsr() {
     renderToString(
       createSSRApp({
         setup() {
-          const { time, isRelativeAccurate, syncByAxiosResponse, stop } = useServerTime();
+          const state = useServerTime();
+          assert.equal('syncByAxiosResponse' in state, false);
+          const { time, isRelativeAccurate, stop } = state;
           states.push({ time, isRelativeAccurate });
-          syncByAxiosResponse({ headers: { date: new Date(baseTime).toUTCString() } });
           stop();
           return () => h('span', `${time.value}:${isRelativeAccurate.value}`);
         },
@@ -43,11 +44,29 @@ async function verifyLifecycle() {
   try {
     const { createApp, h, nextTick } = await import('vue');
     const { serverTime, useServerTime } = await import('@okkkde/use-server-time/vue');
-    const { syncByAxiosResponse, stop } = useServerTime();
-    syncByAxiosResponse({ headers: { date: new Date(baseTime + 30_000).toUTCString() } });
+    const idleState = useServerTime();
+    assert.equal('syncByAxiosResponse' in idleState, false);
+    const { stop } = idleState;
+    const syncResponse = (response) => {
+      try {
+        serverTime.syncByHeaders(response.headers);
+      } catch {
+        // 业务响应仍需原样返回。
+      }
+      return response;
+    };
+    const unreadable = {
+      get headers() {
+        throw new Error('读取响应头失败');
+      },
+    };
+    assert.equal(syncResponse(unreadable), unreadable);
+    assert.equal(serverTime.getSnapshot().isRelativeAccurate, false);
+    const response = { headers: { date: new Date(baseTime + 30_000).toUTCString() } };
+    assert.equal(syncResponse(response), response);
     stop();
-    assert.equal(timers.size, 0, '只取兼容方法不启表');
-    assert.equal(visibilityListeners.size, 0, '只取兼容方法不激活浏览器适配');
+    assert.equal(timers.size, 0, '只取 stop 和单次手动校时不启表');
+    assert.equal(visibilityListeners.size, 0, '只取 stop 和单次手动校时不激活浏览器适配');
 
     const app = createApp({
       setup() {

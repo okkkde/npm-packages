@@ -5,6 +5,7 @@ export type {
   ServerTimeClock,
   ServerTimeListener,
   ServerTimeSnapshot,
+  ServerTimeSyncOptions,
   WebServerTimeClock,
 } from '../web/shared.js';
 export { useServerTime } from './use-server-time.js';

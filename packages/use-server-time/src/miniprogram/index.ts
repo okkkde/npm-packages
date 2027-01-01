@@ -22,5 +22,5 @@ bindCoreClockInternal(serverTime, defaultBundle.internal);
 
 export const serverTimeBehavior: MiniProgramBehavior = createServerTimeBehavior(defaultPageManager);
 
-export type { ServerTimeClock, ServerTimeListener, ServerTimeSnapshot } from '../core/index.js';
+export type { ServerTimeClock, ServerTimeListener, ServerTimeSnapshot, ServerTimeSyncOptions } from '../core/index.js';
 export type { MiniProgramBehavior, MiniProgramServerTimeClock } from './types.js';

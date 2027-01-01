@@ -34,6 +34,14 @@ pnpm run check
 | --------------------------------------------------------------- | -------------------------- | ---------------------------------------------------------------- |
 | [`@okkkde/use-server-time`](packages/use-server-time/README.md) | `packages/use-server-time` | 跨端服务器时间估算工具，支持原生微信小程序、Vue 3 与 React 18/19 |
 
+### 服务器时间接入与升级
+
+Vue 和 React 在客户端拆包前调用一次 `serverTime.syncByAxios(client, options)`，微信在应用启动时调用 `serverTime.syncByWxRequest(options)`。配置类型为 `ServerTimeSyncOptions`。省略配置只看 `Date`，也可单配或同时配置 `timestampHeader` 和 `getTimestampFromBody`。每份响应最多采纳一次，依次尝试毫秒头、正文毫秒值和 `Date`。同源跨秒采样复用已有请求，不保证固定误差。
+
+**内部版本迁移**。根入口、`/vue` 和 Vue 钩子移除 `syncByAxiosResponse`。优先改用上述绑定，单次处理见[配置示例与迁移指南](packages/use-server-time/README.md)。服务端渲染时不要写共享时钟。即使沿用无配置调用，自动校时也会跳过可见 `Age`、已知缓存或超时的样本，并保护已采纳的较强结果。
+
+该包尚未公开发布，内部快速开发阶段的变更按 `patch` 记录。
+
 ## 添加包
 
 [工作区](pnpm-workspace.yaml) 自动发现 `packages/*`。例如创建一个暂不发布的成员：

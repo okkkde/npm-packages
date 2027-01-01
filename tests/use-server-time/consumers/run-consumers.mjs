@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
@@ -19,12 +29,27 @@ const { rollup } = await import(pkgRequire.resolve('rollup'));
 const { default: nodeResolve } = await import(pkgRequire.resolve('@rollup/plugin-node-resolve'));
 const packageName = '@okkkde/use-server-time';
 const publicValues = {
-  [packageName]: ['serverTime', 'syncByAxiosResponse', 'useServerTime'],
-  [`${packageName}/vue`]: ['serverTime', 'syncByAxiosResponse', 'useServerTime'],
+  [packageName]: ['serverTime', 'useServerTime'],
+  [`${packageName}/vue`]: ['serverTime', 'useServerTime'],
   [`${packageName}/react`]: ['serverTime', 'useServerTime'],
   [`${packageName}/miniprogram`]: ['serverTime', 'serverTimeBehavior'],
 };
-const removedNames = ['createServerTime', 'DisposableWebServerTimeClock'];
+const removedNames = ['createServerTime', 'DisposableWebServerTimeClock', 'syncByAxiosResponse', 'syncByBody'];
+
+const syncOptionsFixture = `
+const selectTimestamp: NonNullable<ServerTimeSyncOptions['getTimestampFromBody']> = (data) => {
+  if (typeof data !== 'object' || data === null || !('meta' in data)) return undefined;
+  const meta = data.meta;
+  if (typeof meta !== 'object' || meta === null || !('ms' in meta)) return undefined;
+  return typeof meta.ms === 'number' ? meta.ms : undefined;
+};
+const syncOptions: readonly ServerTimeSyncOptions[] = [
+  {},
+  { timestampHeader: 'X-Server-Ms' },
+  { getTimestampFromBody: selectTimestamp },
+  { timestampHeader: 'X-Server-Ms', getTimestampFromBody: selectTimestamp },
+];
+`;
 
 function getPnpmEnv() {
   const corepackPnpmDir = join(process.env.HOME ?? '', '.cache/node/corepack/v1/pnpm/12.31.0');
@@ -107,6 +132,24 @@ function installIsolatedPackages(dir, packages) {
     { cwd: dir },
     `pnpm add (${dir})`,
   );
+  const dependencies = join(dir, 'node_modules');
+  const isolatedRoot = realpathSync(dir);
+  const directories = [dependencies];
+  let checkedLinks = 0;
+  while (directories.length > 0) {
+    const current = directories.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = relative(isolatedRoot, realpathSync(path));
+        assert.ok(target !== '..' && !target.startsWith('..' + sep) && !isAbsolute(target), `隔离依赖回指: ${path}`);
+        checkedLinks += 1;
+      } else if (entry.isDirectory()) {
+        directories.push(path);
+      }
+    }
+  }
+  console.log(`[依赖隔离] ${basename(dir)} ${checkedLinks} 条链接均解析至当前消费者`);
 }
 
 function runTsc(dir, tsconfigName, expectFailPattern = undefined) {
@@ -117,12 +160,8 @@ function runTsc(dir, tsconfigName, expectFailPattern = undefined) {
   return assertCmdOk(process.execPath, args, { cwd: dir }, `tsc ok (${tsconfigName})`);
 }
 
-function verifyRejectedFactoryTypes(dir, compilerOptions, files, entries) {
-  const checks = entries.flatMap((specifier) => removedNames.map((name) => ({ specifier, name })));
-  const lines = checks.map(
-    ({ specifier, name }, index) =>
-      `import ${name === 'DisposableWebServerTimeClock' ? 'type ' : ''}{ ${name} as removed${index} } from '${specifier}';`,
-  );
+function verifyRejectedTypes(dir, compilerOptions, files, label, checks) {
+  const lines = checks.map(({ source }) => source);
   for (const file of files) {
     writeText(join(dir, file), lines.join('\n'));
   }
@@ -133,7 +172,9 @@ function verifyRejectedFactoryTypes(dir, compilerOptions, files, entries) {
   );
   const program = ts.createProgram(config.fileNames, config.options);
   const diagnostics = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
-  const expected = new Set(files.flatMap((file) => checks.map((_, index) => `${file}:${index}`)));
+  const expected = new Set(
+    files.flatMap((file) => checks.flatMap((check, index) => (check.codes ? [`${file}:${index}`] : []))),
+  );
   const formatted = ts.formatDiagnostics(diagnostics, {
     getCurrentDirectory: () => dir,
     getCanonicalFileName: (file) => file,
@@ -147,18 +188,70 @@ function verifyRejectedFactoryTypes(dir, compilerOptions, files, entries) {
     const reportedName = diagnostic.file.text.slice(diagnostic.start, diagnostic.start + diagnostic.length);
     const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
     assert.ok(
-      check &&
-        [2305, 2724].includes(diagnostic.code) &&
-        reportedName === check.name &&
-        message.includes(`"${check.specifier}"`) &&
+      check?.codes &&
+        check.codes.includes(diagnostic.code) &&
+        (check.name === undefined || reportedName === check.name) &&
+        (check.message === undefined || message.includes(check.message)) &&
         expected.delete(`${basename(diagnostic.file.fileName)}:${line}`),
-      `预期解析到入口后拒绝被移除的导出，实际诊断:\n${formatted}`,
+      `类型负例诊断与预期不符:\n${formatted}`,
     );
   }
-  assert.deepEqual([...expected], [], `工厂值或专用类型仍可导入:\n${formatted}`);
+  assert.deepEqual([...expected], [], `类型负例仍可编译:\n${formatted}`);
   console.log(
-    `[类型负向] ${compilerOptions.moduleResolution}: ${files.length * checks.length} 个旧导入均因名称未导出被拒绝`,
+    `[类型负向] ${compilerOptions.moduleResolution} ${label}: ${files.length * checks.filter((check) => check.codes).length} 项均按预期拒绝`,
   );
+}
+
+function verifyRejectedExports(dir, compilerOptions, files, entries) {
+  const checks = entries.flatMap((specifier, entryIndex) =>
+    removedNames.map((name, nameIndex) => ({
+      source: `import ${name === 'DisposableWebServerTimeClock' ? 'type ' : ''}{ ${name} as removed${entryIndex}_${nameIndex} } from '${specifier}';`,
+      codes: [2305, 2724],
+      name,
+      message: `"${specifier}"`,
+    })),
+  );
+  verifyRejectedTypes(dir, compilerOptions, files, '已移除导出', checks);
+}
+
+function rejectedOptionChecks(method) {
+  return [
+    {
+      source: `clock.${method}{ getTimestampFromBody: 'meta.ms' });`,
+      codes: [2322],
+      name: 'getTimestampFromBody',
+    },
+    {
+      source: `clock.${method}{ getTimestampFromBody: (data: { ms: number }) => data.ms });`,
+      codes: [2322],
+      name: 'getTimestampFromBody',
+    },
+    {
+      source: `clock.${method}{ getTimestampFromBody: async () => 1 });`,
+      codes: [2322],
+      name: 'getTimestampFromBody',
+    },
+    {
+      source: `clock.${method}{ timestampHeader: 1 });`,
+      codes: [2322],
+      name: 'timestampHeader',
+    },
+    {
+      source: `clock.${method}{ getTimestampFromBody: (data) => data.ms });`,
+      codes: [18046],
+      name: 'data',
+    },
+    {
+      source: 'clock.syncByBody(() => 1);',
+      codes: [2339, 2551],
+      name: 'syncByBody',
+    },
+    {
+      source: 'clock.dispose();',
+      codes: [2339],
+      name: 'dispose',
+    },
+  ];
 }
 
 function runPnpm(args, options = {}, label = 'pnpm') {
@@ -186,6 +279,18 @@ function packCandidate(packDir) {
 function verifyCoreAndDistIsolation(installedPkgDir) {
   const manifest = JSON.parse(readFileSync(join(installedPkgDir, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(manifest.exports).sort(), ['.', './miniprogram', './react', './vue']);
+  for (const [entry, basename] of [
+    ['.', 'index'],
+    ['./vue', 'vue'],
+    ['./react', 'react'],
+  ]) {
+    const declaration = manifest.exports[entry];
+    assert.equal(declaration.import.types, `./dist/${basename}.d.ts`);
+    assert.equal(declaration.require.types, `./dist/${basename}.d.cts`);
+  }
+  for (const mode of ['import', 'require']) {
+    assert.equal(manifest.exports['./miniprogram'][mode].types, './dist/miniprogram/index.d.ts');
+  }
 
   // 1. 源码级核心 ES2020 + types:[] 编译检查
   assertCmdOk(
@@ -250,7 +355,11 @@ for (const [index, [specifier, expected]] of Object.entries(publicValues).entrie
     (name) => !(wrappedMiniprogram && index === 3 && ['default', 'module.exports'].includes(name)),
   );
   assert.deepEqual(keys.sort(), expected, specifier + ' 的运行时导出');
+  for (const name of ['syncByAxiosResponse', 'syncByBody', 'ServerTimeSyncOptions']) {
+    assert.equal(name in mod, false, specifier + ' 不应有运行时导出 ' + name);
+  }
   assert.equal('dispose' in mod.serverTime, false, specifier + ' 默认时钟不得提供 dispose');
+  assert.equal('syncByBody' in mod.serverTime, false, specifier + ' 默认时钟不得提供 syncByBody');
 }
 `;
   const esmScript = `
@@ -298,7 +407,8 @@ assert.equal(globalThis.wx.request, wxRequestFn, 'ESM 导入改写了 wx.request
 assert.equal(rootMod.serverTime, vueMod.serverTime, 'ESM . 与 /vue serverTime 必须严格 ===');
 assert.equal(vueMod.serverTime, reactMod.serverTime, 'ESM /vue 与 /react serverTime 必须严格 ===');
 assert.equal(typeof rootMod.useServerTime, 'function');
-assert.equal(typeof rootMod.syncByAxiosResponse, 'function');
+assert.equal(typeof rootMod.serverTime.syncByAxios, 'function');
+assert.notEqual(mpMod.serverTime, rootMod.serverTime, '微信与 Web 默认时钟应隔离');
 assert.equal(typeof reactMod.useServerTime, 'function');
 assert.equal(typeof mpMod.serverTime.syncByWxRequest, 'function');
 assert.equal(typeof mpMod.serverTime.bindPages, 'function');
@@ -374,6 +484,7 @@ assert.equal(globalThis.wx.request, wxRequestFn, 'CJS require 改写了 wx.reque
 assert.equal(rootMod.serverTime, vueMod.serverTime, 'CJS . 与 /vue serverTime 必须严格 ===');
 assert.equal(vueMod.serverTime, reactMod.serverTime, 'CJS /vue 与 /react serverTime 必须严格 ===');
 assert.equal(typeof mpMod.serverTime.bindPages, 'function');
+assert.notEqual(mpMod.serverTime, rootMod.serverTime, '微信与 Web 默认时钟应隔离');
 ${verifyPublicValues}
 
 const forbidden = [
@@ -399,13 +510,15 @@ console.log('CJS zero-side-effects, singleton & rejection OK');
   assertCmdOk(process.execPath, [join(scenarioDir, 'check-esm.mjs')], { cwd: scenarioDir }, 'ESM runtime check');
   assertCmdOk(process.execPath, [join(scenarioDir, 'check-cjs.cjs')], { cwd: scenarioDir }, 'CJS runtime check');
   for (const specifier of Object.keys(publicValues)) {
-    assertCmdFails(
-      process.execPath,
-      ['--input-type=module', '-e', `import { createServerTime } from '${specifier}';`],
-      /SyntaxError: .*?(?:does not provide an export named 'createServerTime'|Named export 'createServerTime' not found)/,
-      { cwd: scenarioDir },
-      `ESM 拒绝从 ${specifier} 导入 createServerTime`,
-    );
+    for (const name of ['createServerTime', 'syncByAxiosResponse']) {
+      assertCmdFails(
+        process.execPath,
+        ['--input-type=module', '-e', `import { ${name} } from '${specifier}';`],
+        new RegExp(`SyntaxError: .*?(?:does not provide an export named '${name}'|Named export '${name}' not found)`),
+        { cwd: scenarioDir },
+        `ESM 拒绝从 ${specifier} 导入 ${name}`,
+      );
+    }
   }
 }
 
@@ -443,6 +556,84 @@ async function main() {
 }
 main().catch((err) => { console.error(err); process.exit(1); });
 `;
+  const axiosOptionsScenario = `
+async function main() {
+  const [mode] = process.argv.slice(2);
+  const dateOnly = Date.parse('Wed, 01 Jan 2025 00:00:00 GMT');
+  const headerMs = dateOnly + 60_123;
+  const bodyMs = dateOnly + 120_456;
+  const expected = { none: dateOnly, header: headerMs, body: bodyMs, both: headerMs }[mode];
+  let selectorCalls = 0;
+  let selectedInput;
+  let requestCount = 0;
+  const rejection = new Error('业务拒绝原因');
+  const body = { meta: [{ ms: bodyMs }] };
+  const options = {};
+  if (mode === 'header' || mode === 'both') options.timestampHeader = 'x-server-ms';
+  if (mode === 'body' || mode === 'both') {
+    options.getTimestampFromBody = (data) => {
+      selectorCalls += 1;
+      selectedInput = data;
+      return data.meta[0].ms;
+    };
+  }
+  const response = {
+    data: JSON.stringify(body),
+    status: 200,
+    statusText: 'OK',
+    headers: { Date: new Date(dateOnly).toUTCString(), 'X-Server-Ms': String(headerMs) },
+  };
+  let transformedInput;
+  const client = axios.create({
+    baseURL: 'https://example.invalid',
+    transformResponse: [(data) => {
+      transformedInput = typeof data === 'string' ? JSON.parse(data) : data;
+      return transformedInput;
+    }],
+    adapter: async (config) => {
+      requestCount += 1;
+      if (config.url === '/fail') throw rejection;
+      response.config = config;
+      return response;
+    },
+  });
+
+  assert.equal(serverTime.getSnapshot().isRelativeAccurate, false);
+  const unbind = mode === 'none' ? serverTime.syncByAxios(client) : serverTime.syncByAxios(client, options);
+  let requestInterceptors = 0;
+  client.interceptors.request.forEach(() => { requestInterceptors += 1; });
+  assert.equal(requestInterceptors, 0);
+  assert.equal(requestCount, 0);
+  let businessCalls = 0;
+  client.interceptors.response.use((value) => {
+    businessCalls += 1;
+    assert.equal(value, response);
+    assert.equal(value.data, transformedInput);
+    return value.data;
+  });
+  assert.deepEqual(await client.get('/time'), body);
+  const first = serverTime.getSnapshot();
+  assert.equal(first.isRelativeAccurate, true);
+  assert.ok(Math.abs(first.time - expected) < 1000, mode + ' observed ' + first.time + ' expected ' + expected);
+  assert.equal(selectorCalls, mode === 'body' ? 1 : 0);
+  if (mode === 'body') assert.equal(selectedInput, transformedInput);
+
+  // 同代重放同一响应对象，替换为明显可区分的合法新输入。
+  response.headers.set('X-Server-Ms', String(headerMs + 180_000));
+  response.headers.set('Date', new Date(dateOnly + 180_000).toUTCString());
+  response.data = JSON.stringify({ meta: [{ ms: bodyMs + 180_000 }] });
+  assert.equal(await client.get('/time'), transformedInput);
+  assert.equal(serverTime.getSnapshot(), first);
+  assert.equal(selectorCalls, mode === 'body' ? 1 : 0);
+  await assert.rejects(client.get('/fail'), (error) => error === rejection);
+  assert.equal(serverTime.getSnapshot(), first);
+  assert.equal(businessCalls, 2);
+  assert.equal(requestCount, 3);
+  unbind();
+  console.log('[Axios 四配置] ' + JSON.stringify({ mode, expected, observed: first.time, selectorCalls, requestCount, businessCalls }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+`;
   const esmAxiosCheck = `
 import assert from 'node:assert/strict';
 import axios from 'axios';
@@ -459,23 +650,50 @@ ${axiosScenario}`;
   assertCmdOk(process.execPath, [join(scenarioDir, 'check-axios.mjs')], { cwd: scenarioDir }, 'Axios ESM runtime');
   assertCmdOk(process.execPath, [join(scenarioDir, 'check-axios.cjs')], { cwd: scenarioDir }, 'Axios CJS runtime');
 
+  for (const [extension, prefix] of [
+    [
+      'mjs',
+      "import assert from 'node:assert/strict'; import axios from 'axios'; import { serverTime } from '@okkkde/use-server-time';",
+    ],
+    [
+      'cjs',
+      "const assert = require('node:assert/strict'); const axios = require('axios'); const { serverTime } = require('@okkkde/use-server-time');",
+    ],
+  ]) {
+    const file = join(scenarioDir, `check-axios-options.${extension}`);
+    writeText(file, prefix + axiosOptionsScenario);
+    for (const mode of ['none', 'header', 'body', 'both']) {
+      const result = assertCmdOk(process.execPath, [file, mode], { cwd: scenarioDir }, `Axios ${extension} ${mode}`);
+      console.log(result.stdout.trim());
+    }
+  }
+
   // 类型检查（Node16 / NodeNext / Bundler + skipLibCheck: false）含 ESM + CJS + Axios
   writeText(
     join(scenarioDir, 'type-full.mts'),
     `import axios from 'axios';
-import { serverTime, syncByAxiosResponse, useServerTime } from '@okkkde/use-server-time';
-import { useServerTime as useVueServerTime } from '@okkkde/use-server-time/vue';
-import { useServerTime as useReactServerTime } from '@okkkde/use-server-time/react';
-import { serverTime as mpServerTime, serverTimeBehavior } from '@okkkde/use-server-time/miniprogram';
-
+import { serverTime, useServerTime, type ServerTimeSyncOptions, type UseServerTimeReturn } from '@okkkde/use-server-time';
+import { serverTime as vueTime, useServerTime as useVueServerTime, type ServerTimeSyncOptions as VueOptions } from '@okkkde/use-server-time/vue';
+import { serverTime as reactTime, useServerTime as useReactServerTime, type ServerTimeSyncOptions as ReactOptions } from '@okkkde/use-server-time/react';
+import { serverTime as mpServerTime, serverTimeBehavior, type ServerTimeSyncOptions as MpOptions } from '@okkkde/use-server-time/miniprogram';
+${syncOptionsFixture}
 const client = axios.create();
+for (const options of syncOptions) {
+  const vueOptions: VueOptions = options;
+  const reactOptions: ReactOptions = options;
+  const mpOptions: MpOptions = options;
+  serverTime.syncByAxios(client, options)();
+  vueTime.syncByAxios(client, vueOptions)();
+  reactTime.syncByAxios(client, reactOptions)();
+  mpServerTime.syncByWxRequest(mpOptions)?.();
+}
 const unbind = serverTime.syncByAxios(client);
 unbind();
 const unsubscribe = serverTime.subscribe(() => {});
 unsubscribe();
-syncByAxiosResponse({ headers: { date: 'Wed, 01 Jan 2025 00:00:00 GMT' } });
+
 const vueRet = useVueServerTime();
-const rootRet = useServerTime();
+const rootRet: UseServerTimeReturn = useServerTime();
 const reactSnap = useReactServerTime();
 const mpRelease = mpServerTime.bindPages();
 const wxRelease = mpServerTime.syncByWxRequest();
@@ -490,8 +708,22 @@ import rootPkg = require('@okkkde/use-server-time');
 import vuePkg = require('@okkkde/use-server-time/vue');
 import reactPkg = require('@okkkde/use-server-time/react');
 import mpPkg = require('@okkkde/use-server-time/miniprogram');
-
+import type { ServerTimeSyncOptions } from '@okkkde/use-server-time';
+import type { ServerTimeSyncOptions as VueOptions } from '@okkkde/use-server-time/vue';
+import type { ServerTimeSyncOptions as ReactOptions } from '@okkkde/use-server-time/react';
+import type { ServerTimeSyncOptions as MpOptions } from '@okkkde/use-server-time/miniprogram';
+${syncOptionsFixture}
 const client = axios.create();
+for (const options of syncOptions) {
+  const vueOptions: VueOptions = options;
+  const reactOptions: ReactOptions = options;
+  const mpOptions: MpOptions = options;
+  rootPkg.serverTime.syncByAxios(client, options)();
+  vuePkg.serverTime.syncByAxios(client, vueOptions)();
+  reactPkg.serverTime.syncByAxios(client, reactOptions)();
+  mpPkg.serverTime.syncByWxRequest(mpOptions)?.();
+}
+mpPkg.serverTime.syncByWxRequest()?.();
 const release = rootPkg.serverTime.syncByAxios(client);
 release();
 const unsubscribe = reactPkg.serverTime.subscribe(() => {});
@@ -537,12 +769,44 @@ export { internalMod };
       files: mode.files,
     });
     runTsc(scenarioDir, `tsconfig.${mode.name}.json`);
-    verifyRejectedFactoryTypes(
+    verifyRejectedExports(
       scenarioDir,
       { module: mode.module, moduleResolution: mode.moduleResolution, target: 'ES2022', lib: ['ES2022', 'DOM'] },
       mode.files.map((file) => file.replace('type-full', 'type-forbidden-factory')),
       Object.keys(publicValues),
     );
+    const compilerOptions = {
+      module: mode.module,
+      moduleResolution: mode.moduleResolution,
+      target: 'ES2022',
+      lib: ['ES2022', 'DOM'],
+    };
+    for (const specifier of Object.keys(publicValues)) {
+      const pathName = specifier.slice(packageName.length + 1) || 'root';
+      const isMiniProgram = pathName === 'miniprogram';
+      const files = mode.files.map((file) => file.replace('type-full', `type-bad-${pathName}`));
+      const checks = [
+        { source: `import { serverTime as clock } from '${specifier}';` },
+        ...rejectedOptionChecks(isMiniProgram ? 'syncByWxRequest(' : 'syncByAxios(client, '),
+      ];
+      if (!isMiniProgram) checks.unshift({ source: "import axios from 'axios'; const client = axios.create();" });
+      if (pathName === 'vue' || pathName === 'root') {
+        checks.push(
+          { source: `import { useServerTime, type UseServerTimeReturn } from '${specifier}';` },
+          {
+            source: 'const { syncByAxiosResponse } = useServerTime();',
+            codes: [2339],
+            name: 'syncByAxiosResponse',
+          },
+          {
+            source: "type Removed = UseServerTimeReturn['syncByAxiosResponse'];",
+            codes: [2339],
+            message: 'syncByAxiosResponse',
+          },
+        );
+      }
+      verifyRejectedTypes(scenarioDir, compilerOptions, files, specifier, checks);
+    }
 
     writeJson(join(scenarioDir, `tsconfig.${mode.name}.forbid-core.json`), {
       compilerOptions: {
@@ -578,7 +842,7 @@ function verifyNoAxiosConsumer(scenarioDir) {
   assert.equal(existsSync(join(scenarioDir, 'node_modules/axios')), false, '无 Axios 场景不得存在 axios');
   writeText(
     join(scenarioDir, 'no-axios.mts'),
-    `import { serverTime, syncByAxiosResponse, useServerTime } from '@okkkde/use-server-time';
+    `import { serverTime, useServerTime } from '@okkkde/use-server-time';
 import { useServerTime as useVueServerTime } from '@okkkde/use-server-time/vue';
 import { useServerTime as useReactServerTime } from '@okkkde/use-server-time/react';
 import { serverTime as mpServerTime, serverTimeBehavior } from '@okkkde/use-server-time/miniprogram';
@@ -598,7 +862,7 @@ const unbind = serverTime.syncByAxios(fakeClient);
 unbind();
 const unsubscribe = serverTime.subscribe(() => {});
 unsubscribe();
-syncByAxiosResponse({ headers: { date: 'Wed, 01 Jan 2025 00:00:00 GMT' } });
+serverTime.syncByHeaders({ date: 'Wed, 01 Jan 2025 00:00:00 GMT' });
 export const summary = {
   root: useServerTime,
   vue: useVueServerTime,
@@ -632,7 +896,7 @@ export const summary = {
   writeText(
     join(scenarioDir, 'run-no-axios.mjs'),
     `import assert from 'node:assert/strict';
-import { serverTime, syncByAxiosResponse } from '@okkkde/use-server-time';
+import { serverTime } from '@okkkde/use-server-time';
 import { serverTime as vueTime } from '@okkkde/use-server-time/vue';
 import { serverTime as reactTime } from '@okkkde/use-server-time/react';
 import { serverTime as mpTime } from '@okkkde/use-server-time/miniprogram';
@@ -640,7 +904,7 @@ import { serverTime as mpTime } from '@okkkde/use-server-time/miniprogram';
 const unsubscribe = serverTime.subscribe(() => {});
 assert.equal(serverTime.syncByTimestamp(1_735_689_600_000), true);
 unsubscribe();
-syncByAxiosResponse({ headers: { date: 'Wed, 01 Jan 2025 00:00:00 GMT' } });
+assert.equal(serverTime.syncByHeaders({ date: 'Wed, 01 Jan 2025 00:00:00 GMT' }), false);
 assert.equal(serverTime, vueTime);
 assert.equal(vueTime, reactTime);
 assert.equal(typeof mpTime.now(), 'number');
@@ -775,23 +1039,21 @@ function verifyLegacyTypes(scenarioDir, framework, source) {
     ['NodeNext', 'NodeNext'],
     ['ESNext', 'Bundler'],
   ]) {
-    const config = ts.parseJsonConfigFileContent(
-      {
-        compilerOptions: {
-          target: 'ES2022',
-          lib: ['ES2022', 'DOM'],
-          module,
-          moduleResolution,
-          strict: true,
-          skipLibCheck: false,
-          noEmit: true,
-          types: [],
-        },
-        files: moduleResolution === 'Bundler' ? ['consumer.mts'] : ['consumer.mts', 'consumer.cts'],
+    const settings = {
+      compilerOptions: {
+        target: 'ES2022',
+        lib: ['ES2022', 'DOM'],
+        module,
+        moduleResolution,
+        strict: true,
+        skipLibCheck: false,
+        noEmit: true,
+        types: [],
       },
-      ts.sys,
-      scenarioDir,
-    );
+      files: moduleResolution === 'Bundler' ? ['consumer.mts'] : ['consumer.mts', 'consumer.cts'],
+    };
+    writeJson(join(scenarioDir, 'tsconfig.legacy.json'), settings);
+    const config = ts.parseJsonConfigFileContent(settings, ts.sys, scenarioDir);
     const program = ts.createProgram(config.fileNames, config.options);
     const diagnostics = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
     const upstream = diagnostics.filter(
@@ -814,6 +1076,13 @@ function verifyLegacyTypes(scenarioDir, framework, source) {
     console.log(
       `[legacy ${framework}] ${moduleResolution} ${config.fileNames.length === 2 ? 'ESM/CJS' : 'ESM'} skipLibCheck:false：非已知上游诊断为 0`,
     );
+    const { status, stdout, stderr } = runCmd(
+      process.execPath,
+      [tscBin, '--noEmit', '--pretty', 'false', '-p', join(scenarioDir, 'tsconfig.legacy.json')],
+      { cwd: scenarioDir },
+    );
+    console.log(`[legacy ${framework}] ${moduleResolution} tsc exit=${status}; 上游 TS2344=${upstream.length}`);
+    assert.equal(status, upstream.length > 0 ? 2 : 0, stdout + stderr);
     if (upstream.length > 0) {
       console.log(ts.formatDiagnostics(upstream, host).trimEnd());
     }
@@ -832,8 +1101,7 @@ import { useServerTime as useVueServerTime } from '@okkkde/use-server-time/vue';
 
 export const app = createSSRApp({
   setup() {
-    const { syncByAxiosResponse, stop } = useServerTime();
-    syncByAxiosResponse({});
+    const { stop } = useServerTime();
     stop();
     const { time, isRelativeAccurate } = useVueServerTime();
     const timeRef: Ref<number> = time;
@@ -908,7 +1176,9 @@ function verifyMiniProgramOnlyAndTsMapping(scenarioDir) {
   // 1. 直接 /miniprogram 子路径验证（仅 ES2020 + types:[]）
   writeText(
     join(scenarioDir, 'mp-subpath.mts'),
-    `import { serverTime, serverTimeBehavior } from '@okkkde/use-server-time/miniprogram';
+    `import { serverTime, serverTimeBehavior, type ServerTimeSyncOptions } from '@okkkde/use-server-time/miniprogram';
+${syncOptionsFixture}
+for (const options of syncOptions) serverTime.syncByWxRequest(options)?.();
 const unbindReq = serverTime.syncByWxRequest();
 const unbindPages = serverTime.bindPages();
 const snap = serverTime.getSnapshot();
@@ -939,7 +1209,11 @@ export { unbindReq, unbindPages, snap, serverTimeBehavior };
   // 2. 5.3 原生 TS 微信示例：paths 将包根 @okkkde/use-server-time 指向 dist/miniprogram/index.d.ts，编译输出 require('@okkkde/use-server-time')
   writeText(
     join(scenarioDir, 'mp-src/app.ts'),
-    `import { serverTime } from '@okkkde/use-server-time';
+    `import { serverTime, type ServerTimeSyncOptions } from '@okkkde/use-server-time';
+${syncOptionsFixture}
+export function verifyMappedOptions() {
+  return syncOptions.map((options) => serverTime.syncByWxRequest(options));
+}
 
 export function bootApp(): { stopRequest: (() => void) | undefined; stopPages: (() => void) | undefined } {
   const stopRequest = serverTime.syncByWxRequest();
@@ -1016,7 +1290,7 @@ serverTime.bindPages(['pages/index/index']);
     files: ['mp-bad-bindpages.ts'],
   });
   runTsc(scenarioDir, 'tsconfig.mp-bad.json', /TS2554|Expected 0 arguments/);
-  verifyRejectedFactoryTypes(
+  verifyRejectedExports(
     scenarioDir,
     {
       target: 'ES2020',
@@ -1029,6 +1303,21 @@ serverTime.bindPages(['pages/index/index']);
     },
     ['mp-bad-factory.ts'],
     [packageName],
+  );
+  verifyRejectedTypes(
+    scenarioDir,
+    {
+      target: 'ES2020',
+      lib: ['ES2020'],
+      types: [],
+      module: 'CommonJS',
+      moduleResolution: 'Node',
+      baseUrl: '.',
+      paths: { [packageName]: ['./node_modules/@okkkde/use-server-time/dist/miniprogram/index.d.ts'] },
+    },
+    ['mp-bad-options.ts'],
+    '微信根名映射',
+    [{ source: `import { serverTime as clock } from '${packageName}';` }, ...rejectedOptionChecks('syncByWxRequest(')],
   );
 
   // 3. 隔离复制 miniprogram_npm/@okkkde/use-server-time（完全脱离 node_modules）解析与运行验证
@@ -1293,7 +1582,7 @@ async function main() {
     const vueRollup = await runNoTreeshakeRollupAudit(
       'vue',
       vueOnlyDir,
-      `export { serverTime, syncByAxiosResponse, useServerTime } from '@okkkde/use-server-time/vue';\n`,
+      `export { serverTime, useServerTime } from '@okkkde/use-server-time/vue';\n`,
       ['vue'],
     );
     assert.equal(

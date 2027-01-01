@@ -392,7 +392,7 @@ describe('Resource Timing 精确补偿与缺证据回退验证（task 3.2）', (
       responseStart: 60,
     });
     expect(
-      tracker.resolveSampleReferenceMs(token, 'https://app.example.com/favicon.ico?t=1&r=1', 100, ORIGIN, ORIGIN + 100),
+      tracker.resolveResponseEvidence(token, 'https://app.example.com/favicon.ico?t=1&r=1', 100, ORIGIN, ORIGIN + 100),
     ).toBeUndefined();
     tracker.stop();
   });

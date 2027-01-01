@@ -14,6 +14,10 @@ export function isValidTimestampMs(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_TIMESTAMP_MS;
 }
 
+export function isValidIntegerTimestampMs(value: unknown): value is number {
+  return isValidTimestampMs(value) && Number.isSafeInteger(value);
+}
+
 export function isSafeNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }

@@ -378,6 +378,25 @@ describe('毫秒时间戳与 RFC 9110 HTTP Date 严格校时（2.2）', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('手动传头不探测 Age，仍按原有 Date 与体积上限校验', () => {
+    const date = 'Wed, 01 Jan 2025 00:00:00 GMT';
+    const receivedAtMs = Date.UTC(2025, 0, 1);
+    const headers = {
+      Date: date,
+      'Content-Length': '524288',
+      get Age() {
+        throw new Error('手动校时无需探测 Age');
+      },
+    };
+    expect(extractDateHeader(headers, receivedAtMs)).toEqual({
+      ok: true,
+      timestampMs: receivedAtMs,
+      contentLength: 524_288,
+    });
+    Object.defineProperty(headers, 'Content-Length', { value: '524289' });
+    expect(extractDateHeader(headers, receivedAtMs)).toEqual({ ok: false, reason: 'payload-too-large' });
+  });
+
   it('坏样本不污染已校准偏移、可信标记、快照引用与订阅通知', () => {
     const baseMs = Date.parse('2026-06-15T12:00:00.000Z');
     const { publicClock, internal } = createCoreClockBundle({

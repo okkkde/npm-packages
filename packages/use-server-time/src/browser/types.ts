@@ -27,6 +27,7 @@ export interface BrowserResourceEntryLike {
   readonly name: string;
   readonly entryType?: string;
   readonly initiatorType?: string;
+  readonly deliveryType?: string;
   readonly startTime?: number;
   readonly fetchStart?: number;
   readonly responseStart?: number;
@@ -61,6 +62,7 @@ export interface BrowserFetchResponseLike {
   readonly url?: string;
   readonly status?: number;
   readonly type?: string;
+  readonly redirected?: boolean;
   readonly headers: unknown;
 }
 

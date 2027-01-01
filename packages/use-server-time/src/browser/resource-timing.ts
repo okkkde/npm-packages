@@ -13,17 +13,22 @@ export interface ResourceRequestToken {
   readonly preExistingEntries: ReadonlySet<BrowserResourceEntryLike>;
 }
 
+interface ResourceResponseEvidence {
+  readonly sampleReferenceMs: number;
+  readonly knownCached: boolean;
+}
+
 export interface ResourceTimingTracker {
   start(): void;
   stop(): void;
   beginRequest(requestUrl: string, requestStartPerfNow: number | undefined): ResourceRequestToken;
-  resolveSampleReferenceMs(
+  resolveResponseEvidence(
     token: ResourceRequestToken,
     responseUrl: string | undefined,
     receivePerfNow: number | undefined,
     monotonicOrigin: number | undefined,
     currentReferenceNow: number | undefined,
-  ): number | undefined;
+  ): ResourceResponseEvidence | undefined;
 }
 
 function readExistingPerformanceEntries(
@@ -130,13 +135,13 @@ export function createResourceTimingTracker(
     };
   }
 
-  function resolveSampleReferenceMs(
+  function resolveResponseEvidence(
     token: ResourceRequestToken,
     responseUrl: string | undefined,
     receivePerfNow: number | undefined,
     monotonicOrigin: number | undefined,
     currentReferenceNow: number | undefined,
-  ): number | undefined {
+  ): ResourceResponseEvidence | undefined {
     if (
       token.requestStartPerfNow === undefined ||
       !Number.isFinite(token.requestStartPerfNow) ||
@@ -230,13 +235,13 @@ export function createResourceTimingTracker(
     }
 
     consumedEntries.add(entry);
-    return sampleReferenceMs;
+    return { sampleReferenceMs, knownCached: entry.deliveryType === 'cache' };
   }
 
   return {
     start,
     stop,
     beginRequest,
-    resolveSampleReferenceMs,
+    resolveResponseEvidence,
   };
 }

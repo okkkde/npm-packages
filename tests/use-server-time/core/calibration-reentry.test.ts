@@ -42,9 +42,8 @@ describe('校时提交与同步重入', () => {
     });
     internal.onLiveCalibrated(tail);
 
-    expect(
-      internal.applyHeaders({ Date: new Date(base + 5000).toUTCString() }, { kind: 'auto', requestStartSeq: 0 }),
-    ).toBe(true);
+    const binding = internal.createAutoSampleBinding();
+    expect(internal.observeAutoSample(binding)?.commit({ kind: 'date', timestampMs: base + 5000 })).toBe(true);
     expect(accepted).toEqual([true]);
     expect(clock.getSnapshot()).toEqual({ time: base + delta, isRelativeAccurate: true });
     expect(clock.now()).toBe(base + delta + 250);

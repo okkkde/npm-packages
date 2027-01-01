@@ -7,6 +7,8 @@
 
 ## 安装与依赖
 
+以下命令适用于包含本文接口的版本发布后。升级前请先阅读下方的迁移说明。
+
 ```sh
 pnpm add @okkkde/use-server-time
 ```
@@ -17,12 +19,12 @@ pnpm add @okkkde/use-server-time
 
 ## 公开入口与 API
 
-| 入口                                                                                | 公开导出                                             | 说明                                                                    |
-| ----------------------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------- |
-| `@okkkde/use-server-time`（`.`）                                                    | `serverTime`、`useServerTime`、`syncByAxiosResponse` | Vue 3 入口（与 `/vue` 等价，同制式共享同一默认 `serverTime` 实例）      |
-| `@okkkde/use-server-time/vue`                                                       | `serverTime`、`useServerTime`、`syncByAxiosResponse` | Vue 3 显式入口                                                          |
-| `@okkkde/use-server-time/react`                                                     | `serverTime`、`useServerTime`                        | React 18/19 入口（同制式与 `.`、`/vue` 共享同一默认 `serverTime` 实例） |
-| `@okkkde/use-server-time`（微信构建后包根） / `@okkkde/use-server-time/miniprogram` | `serverTime`、`serverTimeBehavior`                   | 自包含的原生微信小程序产物，零框架/Axios/浏览器依赖                     |
+| 入口                                                                                | 运行时导出                         | 说明                                                                    |
+| ----------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------- |
+| `@okkkde/use-server-time`（`.`）                                                    | `serverTime`、`useServerTime`      | Vue 3 入口（与 `/vue` 等价，同制式共享同一默认 `serverTime` 实例）      |
+| `@okkkde/use-server-time/vue`                                                       | `serverTime`、`useServerTime`      | Vue 3 显式入口                                                          |
+| `@okkkde/use-server-time/react`                                                     | `serverTime`、`useServerTime`      | React 18/19 入口（同制式与 `.`、`/vue` 共享同一默认 `serverTime` 实例） |
+| `@okkkde/use-server-time`（微信构建后包根） / `@okkkde/use-server-time/miniprogram` | `serverTime`、`serverTimeBehavior` | 自包含的原生微信小程序产物，零框架/Axios/浏览器依赖                     |
 
 同一模块制式的 Web 入口共享默认时钟。ESM、CommonJS 和不同进程各自维护状态。调用方应通过各自的解绑函数释放订阅及请求绑定。真实 Axios 支持枚举拦截器，解绑时会核验回调身份；仅提供 `use`/`eject` 的兼容宿主应在重置或复用编号前先解绑。宿主枚举或移除失败时，旧回调会失效，但可能仍物理留在宿主中。扩展宿主自定义 `forEach` 若在最后一次同步访问命中后、返回前静默清空拦截器，本包无法可靠检测；建议先解绑再清空。本包显式末次解绑仍会核验身份。
 
@@ -30,21 +32,82 @@ pnpm add @okkkde/use-server-time
 
 下表中 `ServerTimeSnapshot` 为 `Readonly<{ time: number; isRelativeAccurate: boolean }>`。
 
-| 方法 / 成员                                               | 适用范围             | 语义与返回值                                                                                                                                                                                        |
-| --------------------------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serverTime.now(): number`                                | 全部                 | 返回当前估算的 UTC Unix 毫秒值，无订阅通知、不启动计时器                                                                                                                                            |
-| `serverTime.getSnapshot(): ServerTimeSnapshot`            | 全部                 | 返回冻结的最近发布快照；内容未变时保持对象引用稳定                                                                                                                                                  |
-| `serverTime.subscribe(listener: () => void): () => void`  | 全部                 | 订阅变化，返回独立幂等释放函数；首次订阅立即追时，末次退订停表                                                                                                                                      |
-| `serverTime.syncByTimestamp(ms: number): boolean`         | 全部                 | 使用毫秒时间戳校时（含零偏移与同值采纳）；成功返回 `true`，拒绝返回 `false`                                                                                                                         |
-| `serverTime.syncByHeaders(headers: unknown): boolean`     | 全部                 | 按 RFC 9110 严格解析 HTTP `Date` 响应头校时（拒绝超过 512 KiB 的响应、闰秒、溢出日期与重复头）；成功返回 `true`，拒绝返回 `false`                                                                   |
-| `serverTime.syncByAxios(client: AxiosLike): () => void`   | Web 默认时钟         | 在业务方 Axios 实例的响应拦截器上监听成功响应（基于 `WeakMap` 管理）；返回幂等解绑函数                                                                                                              |
-| `useServerTime()`                                         | Vue 3 / React 18、19 | Vue 返回 `{ time, isRelativeAccurate, syncByAxiosResponse, stop }`（首次读取引用才激活浏览器监听，作用域退出或调用 `stop()` 释放）；React 基于 `useSyncExternalStore` 返回只读 `ServerTimeSnapshot` |
-| `syncByAxiosResponse(response: unknown): void`            | Vue 3（`.`、`/vue`） | 仅从单次响应中尝试读取 `Date` 头校时，不激活订阅或发起网络请求                                                                                                                                      |
-| `serverTime.syncByWxRequest(): (() => void) \| undefined` | 微信小程序           | 可选的运行时包装 `wx.request` 以采集响应头 `Date`；可安全安装时返回独立解绑函数，否则返回 `undefined`                                                                                               |
-| `serverTime.bindPages(): (() => void) \| undefined`       | 微信小程序           | 无参数启用全应用页面自动更新（需基础库 `>= 3.5.5`）；成功返回解绑函数，不支持或安装失败时向调试面板输出去重 `console.warn` 并返回 `undefined`                                                       |
-| `serverTimeBehavior`                                      | 微信小程序           | 原生 `Page` 使用的 `Behavior`，通过 `pageLifetimes.show/hide` 与 `lifetimes.detached` 按页面实例隔离订阅（需基础库 `>= 2.9.2`）                                                                     |
+| 方法 / 成员                                                                              | 适用范围             | 语义与返回值                                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serverTime.now(): number`                                                               | 全部                 | 返回当前估算的 UTC Unix 毫秒值，无订阅通知、不启动计时器                                                                                                                                           |
+| `serverTime.getSnapshot(): ServerTimeSnapshot`                                           | 全部                 | 返回冻结的最近发布快照；内容未变时保持对象引用稳定                                                                                                                                                 |
+| `serverTime.subscribe(listener: () => void): () => void`                                 | 全部                 | 订阅变化，返回独立幂等释放函数；首次订阅立即追时，末次退订停表                                                                                                                                     |
+| `serverTime.syncByTimestamp(ms: number): boolean`                                        | 全部                 | 使用毫秒时间戳校时（有限正数且不超过 `8640000000000000`，允许零偏移与同值采纳）；成功返回 `true`，拒绝返回 `false`                                                                                 |
+| `serverTime.syncByHeaders(headers: unknown): boolean`                                    | 全部                 | 按 RFC 9110 严格解析 HTTP `Date` 响应头校时（拒绝声明长度超过 512 KiB 的响应、闰秒、溢出日期与重复头）；成功返回 `true`，拒绝返回 `false`                                                          |
+| `serverTime.syncByAxios(client: AxiosLike, options?: ServerTimeSyncOptions): () => void` | Web 默认时钟         | 在业务方 Axios 实例的响应拦截器上监听成功响应（基于 `WeakMap` 管理）；返回幂等解绑函数                                                                                                             |
+| `useServerTime()`                                                                        | Vue 3 / React 18、19 | Vue 返回 `{ time, isRelativeAccurate, stop }`（首次读取引用才激活浏览器监听，仅取 `stop` 不激活，作用域退出或调用 `stop()` 释放）；React 基于 `useSyncExternalStore` 返回只读 `ServerTimeSnapshot` |
+| `serverTime.syncByWxRequest(options?: ServerTimeSyncOptions): (() => void) \| undefined` | 微信小程序           | 可选的运行时包装 `wx.request`，按配置监听响应头或最终成功响应；可安全安装时返回独立解绑函数，否则返回 `undefined`                                                                                  |
+| `serverTime.bindPages(): (() => void) \| undefined`                                      | 微信小程序           | 无参数启用全应用页面自动更新（需基础库 `>= 3.5.5`）；成功返回解绑函数，不支持或安装失败时向调试面板输出去重 `console.warn` 并返回 `undefined`                                                      |
+| `serverTimeBehavior`                                                                     | 微信小程序           | 原生 `Page` 使用的 `Behavior`，通过 `pageLifetimes.show/hide` 与 `lifetimes.detached` 按页面实例隔离订阅（需基础库 `>= 2.9.2`）                                                                    |
+
+## 请求校时配置
+
+四个入口均提供纯类型 `ServerTimeSyncOptions`。推荐只在客户端绑定一次。Vue 和 React 在将响应拆成业务数据之前安装，微信在首次业务请求前安装。绑定本身不发请求、不启表。下表每行是独立方案，`pick` 见下方。
+
+| 配置   | 网页                                                             | 微信                                                         | 尝试顺序             |
+| ------ | ---------------------------------------------------------------- | ------------------------------------------------------------ | -------------------- |
+| 省略   | `serverTime.syncByAxios(client)`                                 | `serverTime.syncByWxRequest()`                               | Date                 |
+| 仅头   | `serverTime.syncByAxios(client, { timestampHeader })`            | `serverTime.syncByWxRequest({ timestampHeader })`            | 毫秒头 → Date        |
+| 仅正文 | `serverTime.syncByAxios(client, { getTimestampFromBody: pick })` | `serverTime.syncByWxRequest({ getTimestampFromBody: pick })` | 正文 → Date          |
+| 两者   | `serverTime.syncByAxios(client, options)`                        | `serverTime.syncByWxRequest(options)`                        | 毫秒头 → 正文 → Date |
+
+```ts
+// time-options.ts。React 可从 /react 导入类型，微信按下文映射包根。
+import type { ServerTimeSyncOptions } from '@okkkde/use-server-time';
+
+const timestampHeader = 'X-Server-Ms';
+
+function readMs(row: unknown): number | undefined {
+  if (typeof row !== 'object' || row === null || !('ms' in row)) return;
+  const ms = row.ms;
+  return typeof ms === 'number' ? ms : undefined;
+}
+
+// 按业务约定读取 data.meta.ms、data.rows[0].ms 或 data[0].ms
+function pick(data: unknown): number | undefined {
+  if (typeof data !== 'object' || data === null) return;
+  if ('meta' in data) return readMs(data.meta);
+  const rows: unknown = 'rows' in data ? data.rows : data;
+  if (!Array.isArray(rows)) return;
+  const first: unknown = rows[0];
+  return readMs(first);
+}
+
+export const options: ServerTimeSyncOptions = { timestampHeader, getTimestampFromBody: pick };
+```
+
+### 何时回退
+
+两个字段只读、可选。每个微信任务或同一有效绑定内的同一 Axios 响应对象最多采纳一次。选定候选后若因时序或质量被拒，不再尝试下一项。同代重放不会重试，解绑重装后按新绑定处理。不要再对同一响应手动校时。
+
+1. `timestampHeader?: string` 指定唯一毫秒头，名称忽略大小写。只收不超过 `8640000000000000` 的正安全整数或相同范围的十进制纯数字串（可带首尾空格或水平制表符）。有效时不读正文。缺失、可见重复（即使同值）、数组、拼接多值、带符号或指数的字符串、小数等非法值及单字段读取异常均可回退。宿主已抹去的重复无法识别。
+2. `getTimestampFromBody?: (data: unknown) => number | undefined` 只接收当前可见的 `res.data`，包括 Axios 此前转换的结果。即使没有头也可同步调用，最多一次。只接受同范围的数值，读取或调用抛错、字符串、异步结果等都回退。两种毫秒值均须由业务确保单位为 Unix 毫秒，包不会推断秒或解析业务字符串。
+3. 最后尝试同一响应的唯一有效 HTTP `Date`。没有候选时不校时。
+
+**整份拒绝**。自动校时发现已知缓存、可见的任意 `Age`（含 `0`）、年龄探测或头容器、键、长度读取异常、数组形式的长度头，或任一可解析的 `Content-Length` 超过 524288 字节，就跳过整个响应，不读正文。长度缺失或恰好等于上限可继续。跨域时请让服务端返回 `Access-Control-Expose-Headers: Date, X-Server-Ms, Age`，按实际头名替换。看不到 `Age` 不能证明响应新鲜。
+
+### 重复绑定与解绑
+
+省略、`undefined` 和 `{}` 等价。绑定时固定两个字段，之后修改原对象无效。同一时钟的同一 Axios 响应管理器或同一微信包装，头名忽略大小写、选择器引用相同才共享。每次成功绑定都返回独立、可重复调用的解绑函数。换配置前先释放全部句柄。末次解绑使旧回调失效，不取消业务请求，不清除已发布的时间及保护。
+
+安装中或已绑定时传入不同配置（包括新闭包或改为无参），两端都同步抛出 `TypeError`，原绑定和计数不变。非对象、数组、配置读取异常、非函数选择器和非法头名也会在注册前抛出 `TypeError`。头名必须是非空 HTTP 字段名记号，不能含空白、冒号或换行，不能用 `Date`、`Age`、`Content-Length`。Axios 客户端或注册编号无效同样抛出 `TypeError`，注册异常原样抛出。只监听 Axios 成功响应，原响应和拒绝原因原样透传。
+
+### 多次采样与误差
+
+- 第一份 `Date` 直接按整秒和观察时刻估算偏移，单是截断就可能慢近一秒，另有传输延迟。若响应新鲜、日期向下取整且钟差稳定，同一来源后续响应跨秒并将可行区间实际缩窄到不足一秒时，可取交集中点。倒序或交集为空的样本会被丢弃。只复用已有请求，不为采样加请求或定时器。
+- 按协议、主机、有效端口、通道、绑定或激活周期、参考时钟及是否已知发送起点分开估算。来源不明只作单次估值。请只绑定可信、时钟一致的后端，同一域名背后多机偏差也会影响结果。
+- 微信和网页图标请求从发出到观察须小于 1000 毫秒。所有自动路径从观察到提交前也须独立小于 1000 毫秒。两段都不能为负，首份也适用。慢网可能始终无法校准。Axios 和 Service Worker 消息只知接收点，不能识别全部迟回。即使延迟近似固定，Axios 跨秒也只能估算扣除共同延迟的偏移，区间再窄也不能保证真实误差。
+- 采样窗口和保护期固定为 30 秒。显式毫秒校准优先，可随时再校准。已知起点的毫秒值或已收窄的有界日期只接受条件误差上界更小的自动结果。仅知接收点的毫秒值是临时估算，不能覆盖上述结果或已收窄的接收相位。临时值只允许同一可识别来源提高毫秒偏移下界，也可由有起点的毫秒或收窄的日期纠偏。单次日期（含手动传头）不能覆盖这些受保护结果。
+- 显式和有起点的毫秒从各次采纳的观察点计期，日期窗口和临时毫秒各自从首份观察点计期，收窄或临时值更新不续期。到期不清除走时和可信标记，回退须等观察点及已知发送点均达到截止的新样本。`isRelativeAccurate` 仅表示本次运行已有有效实时校准，临时估值也可为真。仅恢复会话偏移不会将其设为真。
 
 ## 使用示例
+
+下面的请求模块只在浏览器中加载。Vue 与 React 的服务端渲染（SSR）期间不要绑定请求或将请求数据写入共享时钟。
 
 ### Vue 3
 
@@ -53,8 +116,10 @@ pnpm add @okkkde/use-server-time
 import axios from 'axios';
 import { serverTime } from '@okkkde/use-server-time';
 
+import { options } from './time-options.js';
+
 export const client = axios.create({ baseURL: '/api' });
-export const unbindServerTime = serverTime.syncByAxios(client);
+export const unbindServerTime = serverTime.syncByAxios(client, options);
 // 仅在客户端退役时调用 unbindServerTime()
 ```
 
@@ -62,9 +127,7 @@ export const unbindServerTime = serverTime.syncByAxios(client);
 <script setup lang="ts">
 import { useServerTime } from '@okkkde/use-server-time';
 
-// 支持两种解构用法
-const { time, isRelativeAccurate, syncByAxiosResponse, stop } = useServerTime();
-// 或：const serverClock = useServerTime();
+const { time, isRelativeAccurate } = useServerTime();
 </script>
 
 <template>
@@ -73,7 +136,7 @@ const { time, isRelativeAccurate, syncByAxiosResponse, stop } = useServerTime();
 ```
 
 - 浏览器首次激活前已有有效实时校时，且首次激活批次内该样本仍有效时，可省略首次图标 HEAD；页面恢复可再次触发校时。
-- **服务端渲染（Server-Side Rendering, SSR）**：缺少 `window` 或 `document` 时，每次调用 `useServerTime()` 都会返回独立的静态 `ref(0)`、`ref(false)` 和无副作用方法。客户端挂载后再读取实时值可以保持首帧占位。服务端需要读取本机时间时可使用 `Date.now()`。
+- **服务端渲染（Server-Side Rendering, SSR）**：缺少 `window` 或 `document` 时，每次调用 `useServerTime()` 都会返回独立的静态 `ref(0)`、`ref(false)` 和无副作用的 `stop`。客户端挂载后再读取实时值可以保持首帧占位。服务端需要读取本机时间时可使用 `Date.now()`。
 
 ### React 18 / 19
 
@@ -82,8 +145,10 @@ const { time, isRelativeAccurate, syncByAxiosResponse, stop } = useServerTime();
 import axios from 'axios';
 import { serverTime } from '@okkkde/use-server-time/react';
 
+import { options } from './time-options.js';
+
 export const client = axios.create({ baseURL: '/api' });
-export const unbindServerTime = serverTime.syncByAxios(client);
+export const unbindServerTime = serverTime.syncByAxios(client, options);
 // 仅在客户端退役时调用 unbindServerTime()
 ```
 
@@ -121,7 +186,10 @@ App({
 
 - `syncByWxRequest()` 与 `bindPages()` 相互独立，停用时分别调用 `this.unbindClock?.()` 与 `this.unbindPages?.()`。
 - 全局模式在路由完成后更新前台栈顶页面，首轮写入可能晚于页面的 `onShow`。业务需要在 `onShow` 立即读时可调用 `serverTime.now()`。
-- **请求包装边界**：安装前已被模块提前保存的 `wx.request` 引用不会经过包装；若业务主动调用无参 `requestTask.offHeadersReceived()`，会同时清掉本包的校时监听；全局包装会观察所有经过它的请求（含第三方域名和 404），若只需信任特定后端，请不调用 `syncByWxRequest()`，改在业务请求层调用 `serverTime.syncByHeaders(res.header)`。
+- 需要毫秒值时可将上面的调用改成 `serverTime.syncByWxRequest(options)`，使用前述配置。无法安全安装或第三方已接管时返回 `undefined`，最后解绑只在仍持有包装时还原原属性。预存的原函数可绕过包装。全局包装也观察第三方请求和 404。若只信任部分来源，请跳过全局绑定，在受信请求中手动校时。
+- **省略配置或仅配头**。原参数不变，只监听任务的头事件。普通无效头可等下一次事件，选出候选或整份拒绝即结束。任务缺少监听能力或业务无参调用 `offHeadersReceived()` 清空监听时可能漏采。已采纳后取消不回滚。
+- **配置正文**。不监听早头，只在首次 `success` 入口用最终 `res.header` 和按需读取的 `res.data`，不借早头或其时刻。缺最终头仍可用正文，清空头监听无影响。校时后同步调用业务回调。先到的 `fail`、`complete`、无成功的取消或末次解绑会阻止校时。只在安全副本上包装回调，可补缺省的 `success`。无法安全复制时原样转发并跳过采样。
+- 两条路径均只调用原请求一次，保留原 `RequestTask`、`abort`、业务监听和同步异常。业务回调的接收者、参数、顺序、次数、返回值和异常保持不变。
 
 #### 2. 逐页接入与旧版降级（基础库 `>= 2.9.2`）
 
@@ -183,18 +251,35 @@ const nowMs = serverTime.now();
 - HTTP `Date` 响应头（含 RFC 9110 的三种格式，包括无时区标记的 `asctime`）均按 UTC 严格解析，不做本地时区偏移或固定加八小时处理。
 - 切换设备时区、跨日或夏令时切换不会改变已校准偏移、`isRelativeAccurate` 或实际每 1000 毫秒的推进速率。当地时间格式化由业务层自行处理。
 
-## 迁移差异（对比 `@local/use-server-time@1.3.1`）
+## 从旧版迁移
 
-- 取消对 Vue 和浏览器环境的强耦合，新增 React 18/19（`/react`）与原生微信小程序（包根 / `/miniprogram`）入口。
-- 校时函数 `syncByAxiosResponse()` 单独调用不再启动订阅或联网；推荐改用 `serverTime.syncByAxios(client)` 或 `serverTime.syncByWxRequest()` 绑定请求客户端。
+**破坏性变更**。从旧候选包或 `@local/use-server-time@1.3.1` 迁移时，删除根与 `/vue` 的 `syncByAxiosResponse` 导入。Vue 浏览器和 SSR 的钩子返回值及 `UseServerTimeReturn` 类型也已移除此字段。推荐切换到一次客户端绑定。省略配置的旧调用方式仍可调用，但自动样本现在受缓存、耗时和质量限制。没有独立的 `syncByBody`。
+
+仅需处理单个可信响应时，可在客户端的成功拦截器中安全取头。手动 `syncByHeaders` 只校验本次日期和长度，不跨调用采样，调用方自行确认新鲜度。已验证的毫秒值可直接传给 `syncByTimestamp`，允许合法小数、同值和调低。两者返回采纳与否，拦截器必须另行返回原响应。
+
+```ts
+import { serverTime } from '@okkkde/use-server-time';
+
+export function syncOnce<R extends { headers?: unknown }>(response: R): R {
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    try {
+      serverTime.syncByHeaders(response.headers);
+    } catch {
+      // 响应头属性可能无法读取，业务仍需收到原响应。
+    }
+  }
+  return response;
+}
+```
+
 - 浏览器会话偏移仅写入 `sessionStorage.useServerTime.clockOffset`（十进制字符串，允许负值与显式 `0`），停止读写历史双键（不主动删除旧键），不再使用普通 `window` message 桥，仅监听当前非空 Service Worker 控制器的同基准目录 `server-time` 消息。
-- 保留原 Vue 两种解构方式，但不公开 `/core` 子路径，也不在默认 `serverTime` 实例上暴露 `dispose()`。
+- 不公开 `/core` 子路径，也不在默认 `serverTime` 实例上暴露 `dispose()`。
 
 ## 兼容性与验证范围
 
 - **Vue 3.0.11 类型兼容**。TypeScript 5.8.2 在 `skipLibCheck: false` 下检查该版本时，Node16、NodeNext、Bundler 均可能报告 `@vue/runtime-core/dist/runtime-core.d.ts:1334:33` 的上游 TS2344。
 - **依赖隔离**。关闭无用代码消除（Tree Shaking）时，Vue 与 React 各入口仅需对应框架，微信专用入口自包含。
-- **微信验证环境**。隔离复制用于检查包根解析、TypeScript 根名映射与受控宿主行为。微信开发者工具中的候选包验收覆盖构建 npm、高基础库的全局接入、低基础库的逐页降级和调试面板警告。iOS、Android 微信客户端真机尚未实测。
+- **微信验证环境**。隔离复制用于检查包根解析、TypeScript 根名映射与受控宿主行为。微信开发者工具中的候选包需另行验证构建 npm、高基础库的全局接入、低基础库的逐页降级和调试面板警告。iOS、Android 微信客户端真机尚未实测。
 
 ## 许可
 
@@ -205,5 +290,5 @@ const nowMs = serverTime.now();
 如需回滚接入：
 
 1. 先调用本包返回的解绑函数（如 `unbindServerTime()`、`unbindPages?.()`、`unbindClock?.()`）释放各自的绑定和订阅；宿主清理失败时可能残留已失效的拦截器或监听。
-2. 将导入与依赖恢复为旧包版本；本包不会修改或删除业务方原有监听、页面构造器或历史存储键。
+2. 恢复旧包版本、导入和调用方式，无需迁移采样数据；本包不会修改或删除业务方原有监听、页面构造器或历史存储键。
 3. 回滚至旧版后，新标签页可能读到旧会话偏移估值，须重新经过一次有效校时。
